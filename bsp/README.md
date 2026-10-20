@@ -43,6 +43,16 @@ CubeMX 负责启用 `FDCAN1_IT0_IRQn`，并生成调用 `HAL_FDCAN_IRQHandler(&h
 `bsp_can_rx_overruns()` 返回硬件 FIFO0 消息丢失通知次数（同次通知可能对应多帧丢失）。两者在首次成功初始化前清零，Bus-Off 重启保留累计值。
 缓存只能吸收短时突发，持续接收速率仍须低于主循环消费能力。
 
+## 调试串口输出
+
+`bsp/port/bsp_port_stm32.c` 重写 `fputc()`，应用层包含 `<stdio.h>` 后直接使用 `printf()`，不需要额外的日志初始化。
+输出使用 USART1（PA9/TX，PA10/RX），沿用 CubeMX 的 115200、8N1 配置，必须在 `MX_USART1_UART_Init()` 完成后调用。
+例如 `printf("CAN dropped=%lu\r\n", (unsigned long)bsp_can_rx_dropped());`，换行显式使用 `\r\n`。
+
+当前 Keil AC5 工程未启用 MicroLIB，port 文件同时提供关闭半主机模式所需的 stdout 与退出适配。
+输出是阻塞式逐字节发送，单字节超时 10 ms；只在主循环中少量打印，ISR 中调用会返回 `EOF`，不发送数据。
+当前没有独立的 `bsp_log` 或日志等级模块。
+
 ## 编译校验
 
 不含 HAL 的空壳部分可在主机上做语法检查：
