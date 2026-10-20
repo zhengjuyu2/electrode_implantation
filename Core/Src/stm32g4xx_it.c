@@ -56,6 +56,7 @@
 
 /* External variables --------------------------------------------------------*/
 extern FDCAN_HandleTypeDef hfdcan1;
+extern UART_HandleTypeDef huart3;
 /* USER CODE BEGIN EV */
 /* USER CODE END EV */
 
@@ -137,11 +138,6 @@ void UsageFault_Handler(void)
   }
 }
 
-/* -----------------------------------------------------------------------------
- * 裸机：SysTick 归 HAL 做 1 ms 时基（`HAL_Init()` 里 `HAL_InitTick()` 配的就是它）。
- * SVC / PendSV 在裸机下没有使用者，保留生成器给的空壳即可。
- * -------------------------------------------------------------------------- */
-
 /**
   * @brief This function handles System service call via SWI instruction.
   */
@@ -214,6 +210,20 @@ void FDCAN1_IT0_IRQHandler(void)
   /* USER CODE BEGIN FDCAN1_IT0_IRQn 1 */
 
   /* USER CODE END FDCAN1_IT0_IRQn 1 */
+}
+
+/**
+  * @brief This function handles USART3 global interrupt / USART3 wake-up interrupt through EXTI line 28.
+  */
+void USART3_IRQHandler(void)
+{
+  /* USER CODE BEGIN USART3_IRQn 0 */
+
+  /* USER CODE END USART3_IRQn 0 */
+  HAL_UART_IRQHandler(&huart3);
+  /* USER CODE BEGIN USART3_IRQn 1 */
+
+  /* USER CODE END USART3_IRQn 1 */
 }
 
 /* USER CODE BEGIN 1 */

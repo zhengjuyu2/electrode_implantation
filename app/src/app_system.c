@@ -32,6 +32,7 @@ static bool s_hb_seen;
 static bool s_selftest_done;
 static bool s_force_init_ok;
 static bool s_reset_requested;
+static bool s_estop_latched;
 static bool s_pending_force_fault;
 static int32_t s_force_at_trip;
 
@@ -39,6 +40,7 @@ static bool s_target_dirty;
 static uint16_t s_speed;
 static uint16_t s_pos;
 static uint32_t s_servo_fail;
+static bool s_servo_pending;
 
 static bool s_motor_active;
 static uint32_t s_motor_deadline;
@@ -72,10 +74,13 @@ static void set_state(app_node_state_t next, uint32_t now_ms)
     }
 
     app_node_state_t last = s_state;
+    s_servo_pending = false;
 
     if (last == APP_NODE_ACTIVE) {
-        bsp_motor_set_output(BSP_MOTOR_COAST);
-        bsp_motor_sleep(0);
+        if (next != APP_NODE_FAULT) {
+            bsp_motor_set_output(BSP_MOTOR_COAST);
+            bsp_motor_sleep(0);
+        }
         s_motor_active = false;
         bsp_servo_stop();
     } else if (last == APP_NODE_ARMED) {
@@ -85,6 +90,10 @@ static void set_state(app_node_state_t next, uint32_t now_ms)
     }
 
     s_state = next;
+    if (last == APP_NODE_FAULT) {
+        s_reset_requested = false;
+        s_estop_latched = false;
+    }
 
     switch (next) {
     case APP_NODE_STANDBY:
@@ -127,6 +136,7 @@ static void set_state(app_node_state_t next, uint32_t now_ms)
 
 static void enter_fault(app_fault_t fault, uint32_t now_ms)
 {
+    s_reset_requested = false;
     s_fault = fault;
     set_state(APP_NODE_FAULT, now_ms);
 }
@@ -152,12 +162,14 @@ int app_system_init(uint32_t now_ms)
     s_hb_seen = false;
     s_selftest_done = false;
     s_reset_requested = false;
+    s_estop_latched = false;
     s_pending_force_fault = false;
     s_force_at_trip = 0;
     s_target_dirty = false;
     s_speed = 0u;
     s_pos = 0u;
     s_servo_fail = 0u;
+    s_servo_pending = false;
     s_motor_active = false;
     s_motor_deadline = 0u;
 
@@ -229,6 +241,7 @@ static void handle_event(const app_event_t *ev, uint32_t now_ms)
             s_speed = clamp_u16(ev->data.target.speed, 0u, BSP_SERVO_SPEED_MAX);
             s_pos = clamp_u16(ev->data.target.pos, 0u, BSP_SERVO_POS_MAX);
             s_target_dirty = true;
+            s_t_last_target = now_ms;
             if (s_state == APP_NODE_ARMED) {
                 set_state(APP_NODE_ACTIVE, now_ms);
             }
@@ -247,13 +260,10 @@ static void handle_event(const app_event_t *ev, uint32_t now_ms)
         break;
 
     case APP_EV_CMD_ESTOP:
-        /* 主控急停：立刻断动作并退回待命，不判故障（故障留给本板自己的判据） */
-        bsp_servo_stop();
-        bsp_motor_set_output(BSP_MOTOR_BRAKE);
-        bsp_motor_sleep(1);
-        s_motor_active = false;
-        if (s_state == APP_NODE_ACTIVE || s_state == APP_NODE_ARMED) {
-            set_state(APP_NODE_STANDBY, now_ms);
+        s_estop_latched = true;
+        s_reset_requested = false;
+        if (s_state != APP_NODE_FAULT || s_fault == APP_FAULT_COMM) {
+            enter_fault(APP_FAULT_ESTOP, now_ms);
         }
         break;
 
@@ -262,7 +272,9 @@ static void handle_event(const app_event_t *ev, uint32_t now_ms)
         break;
 
     case APP_EV_RESET:
-        s_reset_requested = true;
+        if (s_state == APP_NODE_FAULT) {
+            s_reset_requested = true;
+        }
         break;
 
     default:
@@ -273,8 +285,28 @@ static void handle_event(const app_event_t *ev, uint32_t now_ms)
 static void do_selftest(uint32_t now_ms)
 {
     if (!s_selftest_done) {
+        int rc;
+
+        if (!s_servo_pending) {
+            rc = bsp_servo_ping();
+            if (rc == BSP_EBUSY) {
+                return;
+            }
+            if (rc != BSP_OK) {
+                enter_fault(APP_FAULT_SERVO, now_ms);
+                return;
+            }
+            s_servo_pending = true;
+            return;
+        }
+
+        rc = bsp_servo_result(NULL);
+        if (rc == BSP_EBUSY) {
+            return;
+        }
+        s_servo_pending = false;
         s_selftest_done = true;
-        if (bsp_servo_ping() != BSP_OK) {
+        if (rc != BSP_OK) {
             enter_fault(APP_FAULT_SERVO, now_ms);
             return;
         }
@@ -291,19 +323,32 @@ static void do_selftest(uint32_t now_ms)
 
 static void service_active(uint32_t now_ms)
 {
-    if (s_target_dirty) {
-        bsp_servo_status_t st;
-        int rc = bsp_servo_extend(s_speed, s_pos, &st, APP_SERVO_TIMEOUT_MS);
+    if (s_servo_pending) {
+        int rc = bsp_servo_result(NULL);
+
+        if (rc == BSP_OK) {
+            s_servo_pending = false;
+            s_servo_fail = 0u;
+            s_t_last_target = now_ms;
+        } else if (rc != BSP_EBUSY) {
+            s_servo_pending = false;
+            s_target_dirty = true;
+            if (++s_servo_fail >= APP_SERVO_MAX_FAIL) {
+                enter_fault(APP_FAULT_SERVO, now_ms);
+                return;
+            }
+        }
+    }
+
+    if (s_target_dirty && !s_servo_pending) {
+        int rc = bsp_servo_extend(s_speed, s_pos, APP_SERVO_TIMEOUT_MS);
 
         if (rc == BSP_OK) {
             s_target_dirty = false;
-            s_servo_fail = 0u;
-            s_t_last_target = now_ms;
-        } else if (++s_servo_fail >= APP_SERVO_MAX_FAIL) {
+            s_servo_pending = true;
+        } else if (rc != BSP_EBUSY && ++s_servo_fail >= APP_SERVO_MAX_FAIL) {
             enter_fault(APP_FAULT_SERVO, now_ms);
             return;
-        } else {
-            /* 留在 dirty，下个周期重试 */
         }
     }
 
@@ -325,7 +370,19 @@ static void service_active(uint32_t now_ms)
 
 static void service_fault(uint32_t now_ms)
 {
+    if (s_estop_latched &&
+        (!s_reset_requested || !app_force_is_ready() ||
+         !app_force_is_recovered() || !hb_fresh(now_ms))) {
+        return;
+    }
+
     switch (s_fault) {
+    case APP_FAULT_ESTOP:
+        app_force_clear_trip();
+        s_fault = APP_FAULT_NONE;
+        set_state(s_selftest_done ? APP_NODE_STANDBY : APP_NODE_INIT, now_ms);
+        break;
+
     case APP_FAULT_COMM:
         if (hb_fresh(now_ms)) {
             s_fault = APP_FAULT_NONE;
@@ -363,6 +420,7 @@ void app_system_step(uint32_t now_ms)
         return;
     }
     s_next_ctrl_ms += APP_CTRL_PERIOD_MS;
+    bsp_servo_step();
 
     app_event_t ev;
     while (pop_event(&ev)) {

@@ -683,7 +683,8 @@
               <FileName>app_can.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\app\src\app_can.c</FilePath>
-            </File>            <File>
+            </File>
+            <File>
               <FileName>app_imu.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\app\src\app_imu.c</FilePath>
@@ -722,7 +723,8 @@
               <FileName>app_can.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\app\include\app_can.h</FilePath>
-            </File>            <File>
+            </File>
+            <File>
               <FileName>app_imu.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\app\include\app_imu.h</FilePath>

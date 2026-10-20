@@ -42,10 +42,19 @@ app/
 | `ACTIVE` | 按命令，超时自动滑行 | 有新目标才下发 | 开启 |
 | `FAULT` | **刹车（IN1=IN2=1）+ `nSLEEP=1`** | 停止 | 关闭 |
 
-故障码：`1` 超力（人工复位）、`2` 通讯丢失（心跳恢复即自动复位）、`3` 伺服无应答、`4` 自检失败。
+故障码：`1` 超力（人工复位）、`2` 通讯丢失（心跳恢复即自动复位）、`3` 伺服无应答、`4` 自检失败、`5` 主控急停（人工复位）。
 复位条件按 `移植需求确认.md` D10：主控复位 + 力值回落 + 通讯可接受，三者同时满足。
 
-`ESTOP`（主控急停）不判故障，直接 `servo_stop` + 刹车 + 退回 `STANDBY`。
+`ESTOP`（主控急停）进入 `FAULT` 并锁存：电机保持刹车、驱动保持唤醒，取消伺服请求并安排停止帧。
+故障期间 ARM、TARGET、MOTOR、DISARM 不解除锁存。急停前收到的 RESET 不会用于解除之后的故障；再次急停会清除尚未完成的复位请求。
+只有急停后收到 RESET、力传已完成去皮且力值低于阈值、主控心跳在 100 ms 内，才允许复位。
+条件暂不满足时保留请求并继续等待。正常复位回 `STANDBY`，须重新 ARM；若上电伺服自检尚未完成，则回 `INIT` 完成自检。
+急停发生时若已有超力、伺服或自检故障，保留原故障码，同时增加急停复位条件；已有通讯故障则改为急停故障，禁止心跳恢复后自动解锁。
+
+CAN 沿用现有报文（节点号 1）：`0x201`（或广播 `0x200`）的 `data[0]=3` 触发急停，`data[0]=4` 请求复位。
+COMMAND 长度至少 7 字节，`data[6]` 为序号，每条新命令应更新序号以通过去重。
+`STATUS 0x181`、`HEARTBEAT 0x701` 的 `data[1]` 和 `EMCY 0x081` 的 `data[0]` 上报故障码 `5`；已有故障保留时上报原码。
+复用现有 `FAULT=4` 状态值和报文 ID，不新增复位状态编号或标准 CANopen NMT 命令；复位成功由 STATUS/HEARTBEAT 中的状态及故障码确认。
 
 ## 3. 关键数值（`app_config.h`）
 
@@ -58,6 +67,11 @@ app/
 | ACTIVE 保持 | 200 ms 无新目标 → `ARMED` | D9 |
 | 心跳超时 | 100 ms | `分布式控制与CAN通信.md` |
 | 伺服应答超时 | 200 ms，连 3 次失败判故障 | 旧 `servo_extend(...,100)` 放宽 |
+
+伺服运动和开机自检均采用异步请求：提交后立即返回，每拍先调用 `bsp_servo_step()`，
+再由状态机通过 `bsp_servo_result()` 消费应答或错误，不在主循环等待串口回复。
+等待期间收到的新目标只保留最新值；当前请求完成后下发。总线忙不计失败，应答/发送失败沿用连续失败计数。
+退出工作状态或急停时取消未完成请求并安排停止帧，避免旧请求结果影响下一状态。
 
 ## 4. 接进工程
 
@@ -98,10 +112,9 @@ app_main_init();    /* 板级 + 电机/伺服/力传初始化 */
 | 3 | `app_can_step()` | CAN 收发：收 COMMAND 翻事件、发 STATUS/HEARTBEAT/EMCY | ≈ 0.1 ms（无帧时更少） |
 | 4 | `app_imu_step()` | IMU 采样（**空实现**，`APP_IMU_ENABLE 0`） | 0（启用后 ≈1.8 ms @100 kHz） |
 
-**为什么不用 RTOS**：四个阶段周期相同、全部非阻塞，一拍最坏 ≈2 ms，而时延最紧的
-力判据窗口是 30 ms（连续 3 拍）——抢占调度在这个系统里没有收益，却把
-"栈溢出 / 优先级反转 / 堆耗尽 / 临界区过长"这些**静默故障**带给了接手的人。
-固定顺序把力采样放在最前，保证安全判据不被 I²C/串口阻塞拖延。
+当前采用固定顺序的裸机调度，力采样放在最前。伺服发送和等待应答已改为中断与异步状态推进，
+不会因 200 ms 应答超时占住主循环；ADS1220、CAN 发送等接口仍有阻塞超时，
+因此表中正常耗时不能当作整拍的最坏耗时，实际时序仍需上板测量。
 
 **并发约定**（裸机单线程，天然成立；写在这里是给以后加中断的人看）：
 
@@ -109,13 +122,12 @@ app_main_init();    /* 板级 + 电机/伺服/力传初始化 */
 - `app_system_post()` 在中断里也可以调（单生产者单消费者环，写入是单字操作）。
 - USART3 接收在中断里逐字节组帧，中断里只做状态机，不调用阻塞函数。
 
-**RTOS 备选（当前不参与编译）**：`Middlewares/Third_Party/FreeRTOS/`、
-`Core/Inc/FreeRTOSConfig.h`、`app/src/app_tasks.c`、`Core/Src/stm32g4xx_it.c` 里
-三个向量的 `#if 0`、`Core/Src/stm32g4xx_hal_timebase_tim.c.disabled` 都还在工程目录里。
-将来要回到 RTOS：把内核与 `app_tasks.c` 加回 Keil 工程、加两条 FreeRTOS 头路径、
-恢复 `it.c` 的屏蔽、把 `.disabled` 改回 `.c`，并在 `main.c` 用 `app_main_start()` 替换
-`app_main_loop()`（`app_main_start()` 需要按 D6 原文重新加回来，代码在 git 之外没有备份，
-可参照 `app_tasks.c` 的注释重建）。
+**RTOS 备选（当前不参与编译）**：工作区已移除 `Middlewares/Third_Party/FreeRTOS/` 内核，
+`Core/Inc/FreeRTOSConfig.h`、`app/src/app_tasks.c` 和
+`Core/Src/stm32g4xx_hal_timebase_tim.c.disabled` 保留供参考。
+需要恢复内核时可执行 `git restore --source=088510d -- Middlewares/Third_Party/FreeRTOS`，
+该归档提交仍保留在 master 历史中。恢复 RTOS 运行还需重新配置 Keil 源文件、头路径、
+SVC/PendSV/SysTick 处理、HAL 时基及任务启动入口，不能只恢复内核目录就运行。
 
 **CubeMX 重新生成后要检查的**：`Core/Src/stm32g4xx_it.c` 的 `SysTick_Handler` 必须调用
 `HAL_IncTick()`（裸机时 HAL 的 1 ms 时基就靠它）；`stm32g4xx_hal_timebase_tim.c.disabled`
@@ -156,5 +168,4 @@ app_main_init();    /* 板级 + 电机/伺服/力传初始化 */
 - `STATUS.pos` 目前是**最近一次下发的目标位置**，不是伺服实际回读位置——
   等 `app_system` 暴露伺服快照后替换。
 - 参数（力阈值、去皮、速度上限、节点号）写死在 `app_config.h`，改值要重编译。
-- 阻塞式 HAL 调用（伺服串口帧、ADS1220 SPI、IMU I²C）在主循环里会占满这一拍，
-  预算够用（≈2 ms/10 ms），但等硬件到位后建议换 DMA/中断。
+- ADS1220 SPI、CAN 发送和启用后的 IMU I²C 仍使用带超时的阻塞式 HAL 调用，需上板核对异常路径的耗时。
