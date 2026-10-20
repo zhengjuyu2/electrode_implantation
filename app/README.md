@@ -122,13 +122,12 @@ app_main_init();    /* 板级 + 电机/伺服/力传初始化 */
 - `app_system_post()` 在中断里也可以调（单生产者单消费者环，写入是单字操作）。
 - USART3 接收在中断里逐字节组帧，中断里只做状态机，不调用阻塞函数。
 
-**RTOS 备选（当前不参与编译）**：`Middlewares/Third_Party/FreeRTOS/`、
-`Core/Inc/FreeRTOSConfig.h`、`app/src/app_tasks.c`、`Core/Src/stm32g4xx_it.c` 里
-三个向量的 `#if 0`、`Core/Src/stm32g4xx_hal_timebase_tim.c.disabled` 都还在工程目录里。
-将来要回到 RTOS：把内核与 `app_tasks.c` 加回 Keil 工程、加两条 FreeRTOS 头路径、
-恢复 `it.c` 的屏蔽、把 `.disabled` 改回 `.c`，并在 `main.c` 用 `app_main_start()` 替换
-`app_main_loop()`（`app_main_start()` 需要按 D6 原文重新加回来，代码在 git 之外没有备份，
-可参照 `app_tasks.c` 的注释重建）。
+**RTOS 备选（当前不参与编译）**：工作区已移除 `Middlewares/Third_Party/FreeRTOS/` 内核，
+`Core/Inc/FreeRTOSConfig.h`、`app/src/app_tasks.c` 和
+`Core/Src/stm32g4xx_hal_timebase_tim.c.disabled` 保留供参考。
+需要恢复内核时可执行 `git restore --source=088510d -- Middlewares/Third_Party/FreeRTOS`，
+该归档提交仍保留在 master 历史中。恢复 RTOS 运行还需重新配置 Keil 源文件、头路径、
+SVC/PendSV/SysTick 处理、HAL 时基及任务启动入口，不能只恢复内核目录就运行。
 
 **CubeMX 重新生成后要检查的**：`Core/Src/stm32g4xx_it.c` 的 `SysTick_Handler` 必须调用
 `HAL_IncTick()`（裸机时 HAL 的 1 ms 时基就靠它）；`stm32g4xx_hal_timebase_tim.c.disabled`

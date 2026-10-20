@@ -138,11 +138,6 @@ void UsageFault_Handler(void)
   }
 }
 
-/* -----------------------------------------------------------------------------
- * 裸机：SysTick 归 HAL 做 1 ms 时基（`HAL_Init()` 里 `HAL_InitTick()` 配的就是它）。
- * SVC / PendSV 在裸机下没有使用者，保留生成器给的空壳即可。
- * -------------------------------------------------------------------------- */
-
 /**
   * @brief This function handles System service call via SWI instruction.
   */

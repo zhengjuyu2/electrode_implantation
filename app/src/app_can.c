@@ -26,7 +26,7 @@
 #include "bsp_can.h"
 #include "bsp_err.h"
 
-/* ---------------- 报文常量 ---------------- */
+ /* ---------------- 报文常量 ---------------- */
 
 #define CAN_ID_EMCY(n)       (0x080u + (uint32_t)(n))
 #define CAN_ID_STATUS(n)     (0x180u + (uint32_t)(n))
@@ -71,14 +71,14 @@ static struct {
 
 /* ---------------- 小工具 ---------------- */
 
-static void put_i16(uint8_t *p, int16_t v)
+static void put_i16(uint8_t* p, int16_t v)
 {
     uint16_t u = (uint16_t)v;
     p[0] = (uint8_t)(u & 0xFFu);
     p[1] = (uint8_t)(u >> 8);
 }
 
-static uint16_t get_u16(const uint8_t *p)
+static uint16_t get_u16(const uint8_t* p)
 {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
@@ -89,13 +89,14 @@ static int16_t counts_to_mn(int32_t counts)
 
     if (mn > 32767.0f) {
         mn = 32767.0f;
-    } else if (mn < -32768.0f) {
+    }
+    else if (mn < -32768.0f) {
         mn = -32768.0f;
     }
     return (int16_t)mn;
 }
 
-static int send_frame(uint32_t id, const uint8_t *data, uint8_t dlc)
+static int send_frame(uint32_t id, const uint8_t* data, uint8_t dlc)
 {
     bsp_can_frame_t f;
 
@@ -110,7 +111,7 @@ static int send_frame(uint32_t id, const uint8_t *data, uint8_t dlc)
 
 /* ---------------- 收：COMMAND → 事件 ---------------- */
 
-static void post_event(const app_event_t *ev)
+static void post_event(const app_event_t* ev)
 {
     /* 队列满说明这一拍的事件比状态机能吃的还多，丢掉即可：
        100 Hz 重发下一条命令会带回同样的语义（motor_key 是电平）。 */
@@ -133,7 +134,7 @@ static void handle_motor_key(uint8_t key)
     post_event(&ev);
 }
 
-static void handle_command(const bsp_can_frame_t *f, uint32_t now_ms)
+static void handle_command(const bsp_can_frame_t* f, uint32_t now_ms)
 {
     uint8_t  cmd;
     uint8_t  flags;
@@ -149,11 +150,11 @@ static void handle_command(const bsp_can_frame_t *f, uint32_t now_ms)
     /* 报文能到就说明链路活着；判活不看内容是否合法 */
     (void)app_system_notify_heartbeat(now_ms);
 
-    cmd   = f->data[0];
+    cmd = f->data[0];
     flags = f->data[1];
-    pos   = get_u16(&f->data[2]);
+    pos = get_u16(&f->data[2]);
     speed = get_u16(&f->data[4]);
-    seq   = f->data[6];
+    seq = f->data[6];
 
     if ((s_can.have_seq != 0u) && (seq == s_can.last_seq)) {
         return;   /* 重复帧：seq 未变 */
