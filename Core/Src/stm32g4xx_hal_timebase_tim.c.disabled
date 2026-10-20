@@ -1,0 +1,146 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file    stm32g4xx_hal_timebase_tim.c
+  * @brief   HAL time base based on the hardware TIM (TIM6, register level).
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/*
+ * 为什么要这个文件（FreeRTOS 移植的必要配套）：
+ *   SysTick 让给 FreeRTOS 做调度节拍后，HAL_IncTick() 没地方调用了，
+ *   HAL_GetTick()/HAL_Delay() 会永久停住，所有带超时的 HAL 驱动都会失效。
+ *   所以把 HAL 的 1 ms 时基换到 TIM6，SysTick 从此只属于内核。
+ *
+ * 为什么直接写寄存器而不是用 HAL_TIM：
+ *   当前 CubeMX 工程没有启用任何 TIM（PB0/PB1 已从 TIM3 改回 GPIO），
+ *   因此 `STM32G4xx_HAL_Driver` 里的 tim 驱动文件被生成器删掉了、
+ *   `HAL_TIM_MODULE_ENABLED` 也是关闭的。为了不给工程平白加回一个 HAL 模块，
+ *   这里只用 CMSIS 的寄存器宏配置 TIM6（1 kHz 更新中断）。
+ *
+ * 生效方式：
+ *   HAL_InitTick() 在 stm32g4xx_hal.c 里是 __weak 定义，本文件给出强定义，
+ *   链接时自动覆盖，不需要改 .ioc。
+ *
+ * 对应中断：
+ *   TIM6_DAC_IRQHandler 在 Core/Src/stm32g4xx_it.c 里，负责清 UIF 并调 HAL_IncTick()。
+ *
+ * 若将来在 CubeMX 里把 Timebase Source 选成 TIM6，生成器会生成同样职责的
+ * 文件（HAL_TIM 版）和对应中断，届时删掉本文件即可。
+ */
+
+/* Includes ------------------------------------------------------------------*/
+#include "stm32g4xx_hal.h"
+
+/* Private define ------------------------------------------------------------*/
+#define TIMEBASE_TIM              TIM6
+#define TIMEBASE_TIM_IRQn         TIM6_DAC_IRQn
+
+/* Private variables ---------------------------------------------------------*/
+/* 供 stm32g4xx_it.c 判断时基是否已经起来（0 = 未初始化） */
+volatile uint8_t g_tim6_timebase_ready = 0U;
+
+/* Private functions ---------------------------------------------------------*/
+
+static uint32_t timebase_get_tim_clock(void)
+{
+  RCC_ClkInitTypeDef clkconfig;
+  uint32_t pFlashLatency;
+  uint32_t timclock;
+
+  timclock = HAL_RCC_GetPCLK1Freq();
+  HAL_RCC_GetClockConfig(&clkconfig, &pFlashLatency);
+
+  /* G4 的 TIMPRE 默认行为：APB 预分频不为 1 时，定时器时钟 = PCLK x 2 */
+  if (clkconfig.APB1CLKDivider != RCC_HCLK_DIV1)
+  {
+    timclock *= 2U;
+  }
+
+  return timclock;
+}
+
+/**
+  * @brief  This function configures the TIM6 as a time base source.
+  *         The time source is configured to have 1ms time base with a dedicated
+  *         Tick interrupt priority.
+  * @note   This function is called automatically at the beginning of program after
+  *         reset by HAL_Init() or at any time when clock is configured, by
+  *         HAL_RCC_ClockConfig().
+  * @param  TickPriority: Tick interrupt priority.
+  * @retval HAL status
+  */
+HAL_StatusTypeDef HAL_InitTick(uint32_t TickPriority)
+{
+  uint32_t timclock;
+  uint32_t prescaler;
+
+  if (TickPriority >= (1UL << __NVIC_PRIO_BITS))
+  {
+    return HAL_ERROR;
+  }
+
+  timclock = timebase_get_tim_clock();
+  if (timclock == 0U)
+  {
+    return HAL_ERROR;
+  }
+
+  /* 计数器时钟 1 MHz → 每 1000 计数 1 ms */
+  prescaler = (timclock / 1000000U) - 1U;
+
+  __HAL_RCC_TIM6_CLK_ENABLE();
+
+  /* 先停表，改分频/周期，再重新开局 */
+  TIMEBASE_TIM->CR1  = 0U;
+  TIMEBASE_TIM->PSC  = prescaler;
+  TIMEBASE_TIM->ARR  = (1000000U / 1000U) - 1U;
+  TIMEBASE_TIM->CR2  = 0U;
+  TIMEBASE_TIM->EGR  = TIM_EGR_UG_Msk;    /* 立刻把 PSC/ARR 装进影子寄存器 */
+  TIMEBASE_TIM->SR   = ~TIM_SR_UIF_Msk;   /* 清掉 UG 引起的更新标志（rc_w0） */
+  TIMEBASE_TIM->DIER = TIM_DIER_UIE_Msk;  /* 只开更新中断 */
+
+  TIMEBASE_TIM->CR1 = TIM_CR1_CEN_Msk;
+  g_tim6_timebase_ready = 1U;
+
+  /* 时基中断优先级：TICK_INT_PRIORITY = 15（最低），与 FreeRTOS 的
+     configLIBRARY_LOWEST_INTERRUPT_PRIORITY 一致，不会挡住任务切换。 */
+  HAL_NVIC_SetPriority(TIMEBASE_TIM_IRQn, TickPriority, 0U);
+  HAL_NVIC_EnableIRQ(TIMEBASE_TIM_IRQn);
+
+  uwTickPrio = TickPriority;
+
+  return HAL_OK;
+}
+
+/**
+  * @brief  Suspend Tick increment.
+  * @note   Disable the tick increment by disabling TIM6 update interrupt.
+  * @param  None
+  * @retval None
+  */
+void HAL_SuspendTick(void)
+{
+  TIMEBASE_TIM->DIER &= ~TIM_DIER_UIE_Msk;
+}
+
+/**
+  * @brief  Resume Tick increment.
+  * @note   Enable the tick increment by enabling TIM6 update interrupt.
+  * @param  None
+  * @retval None
+  */
+void HAL_ResumeTick(void)
+{
+  TIMEBASE_TIM->DIER |= TIM_DIER_UIE_Msk;
+}
