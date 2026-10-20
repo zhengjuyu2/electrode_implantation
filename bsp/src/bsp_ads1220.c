@@ -1,0 +1,161 @@
+/**
+ * @file    bsp_ads1220.c
+ * @brief   ADS1220 力传感器 ADC（SPI1，Mode 1，2.25 MHz，软件片选 PA4，数据就绪 PC13）。
+ *
+ * 对应 ESP32 侧 `common_components/ads1220/ads1220.c`：
+ *   初始化序列、寄存器值、命令字、RDATA 的 3 字节拼接方式全部照搬；
+ *   差异只有 SPI 由 ESP-IDF 换成 HAL、CS 由 GPIO 宏换成 `main.h` 的 `ADS_CS`。
+ *
+ * 命令字（ADS1220 与 ADS1118 不同，注意别按 ADS1118 的写）：
+ *   RESET 0x06、START/SYNC 0x08、POWERDOWN 0x02、RDATA 0x10、
+ *   RREG 0x2n、WREG 0x4n（n = (起始寄存器 << 2) | (个数 - 1)）
+ */
+#include "main.h"
+#include "spi.h"
+#include "bsp_err.h"
+#include "bsp_port.h"
+#include "bsp_ads1220.h"
+
+#define ADS_CMD_RESET        0x06u
+#define ADS_CMD_START_SYNC   0x08u
+#define ADS_CMD_POWERDOWN    0x02u
+#define ADS_CMD_RDATA        0x10u
+#define ADS_CMD_RREG_ALL     0x22u   /* RREG 起始 0、读 3 个 */
+#define ADS_CMD_WREG_ALL     0x42u   /* WREG 起始 0、写 3 个 */
+
+#define ADS_REG0             0x0Cu   /* AIN0/AIN1、增益 128、PGA 开 */
+#define ADS_REG1             0xA4u   /* 600 SPS、连续转换 */
+#define ADS_REG2             0xC0u   /* 内部 2.048 V 基准 */
+
+#define ADS_SPI_TIMEOUT_MS   10u
+#define ADS_CS_SETTLE_NOP    24u
+
+#define CS_LOW()  HAL_GPIO_WritePin(ADS_CS_GPIO_Port, ADS_CS_Pin, GPIO_PIN_RESET)
+#define CS_HIGH() HAL_GPIO_WritePin(ADS_CS_GPIO_Port, ADS_CS_Pin, GPIO_PIN_SET)
+
+/* CS 拉低到第一个 SCLK 之间需要 ≥ 100 ns（tCSS） */
+static void cs_settle(void)
+{
+    for (volatile uint32_t i = 0; i < ADS_CS_SETTLE_NOP; i++) {
+        __NOP();
+    }
+}
+
+static int ads_transfer(const uint8_t *tx, uint8_t *rx, uint16_t len)
+{
+    HAL_StatusTypeDef st;
+
+    CS_LOW();
+    cs_settle();
+
+    if (rx != NULL) {
+        st = HAL_SPI_TransmitReceive(&hspi1, (uint8_t *)tx, rx, len, ADS_SPI_TIMEOUT_MS);
+    } else {
+        st = HAL_SPI_Transmit(&hspi1, (uint8_t *)tx, len, ADS_SPI_TIMEOUT_MS);
+    }
+
+    CS_HIGH();
+
+    return (st == HAL_OK) ? BSP_OK : BSP_EBUS;
+}
+
+static int ads_send_cmd(uint8_t cmd)
+{
+    uint8_t tx[1] = { cmd };
+
+    return ads_transfer(tx, NULL, 1u);
+}
+
+int bsp_ads1220_init(void)
+{
+    const uint8_t cfg[4] = { ADS_CMD_WREG_ALL, ADS_REG0, ADS_REG1, ADS_REG2 };
+    int rc;
+
+    CS_HIGH();
+
+    rc = ads_send_cmd(ADS_CMD_RESET);
+    if (rc != BSP_OK) {
+        return rc;
+    }
+    bsp_port_delay_ms(1u);
+
+    rc = ads_transfer(cfg, NULL, (uint16_t)sizeof(cfg));
+    if (rc != BSP_OK) {
+        return rc;
+    }
+    bsp_port_delay_ms(1u);
+
+    return bsp_ads1220_ping();
+}
+
+int bsp_ads1220_ping(void)
+{
+    const uint8_t tx[4] = { ADS_CMD_RREG_ALL, 0x00u, 0x00u, 0x00u };
+    uint8_t rx[4] = { 0 };
+    int rc = ads_transfer(tx, rx, (uint16_t)sizeof(tx));
+
+    if (rc != BSP_OK) {
+        return rc;
+    }
+
+    if (rx[1] != ADS_REG0 || rx[2] != ADS_REG1 || rx[3] != ADS_REG2) {
+        return BSP_ENODEV;
+    }
+
+    return BSP_OK;
+}
+
+int bsp_ads1220_start(void)
+{
+    return ads_send_cmd(ADS_CMD_START_SYNC);
+}
+
+int bsp_ads1220_stop(void)
+{
+    return ads_send_cmd(ADS_CMD_POWERDOWN);
+}
+
+int bsp_ads1220_wait_drdy(uint32_t timeout_ms)
+{
+    uint32_t deadline = bsp_port_millis() + timeout_ms;
+
+    while (bsp_port_ads_drdy_level() == 0) {
+        if ((int32_t)(bsp_port_millis() - deadline) >= 0) {
+            return BSP_ETIMEOUT;
+        }
+    }
+
+    return BSP_OK;
+}
+
+int bsp_ads1220_read_raw(int32_t *raw, uint32_t timeout_ms)
+{
+    const uint8_t tx[4] = { ADS_CMD_RDATA, 0x00u, 0x00u, 0x00u };
+    uint8_t rx[4] = { 0 };
+    int32_t val;
+    int rc;
+
+    if (raw == NULL) {
+        return BSP_EINVAL;
+    }
+
+    if (timeout_ms != 0u) {
+        rc = bsp_ads1220_wait_drdy(timeout_ms);
+        if (rc != BSP_OK) {
+            return rc;
+        }
+    }
+
+    rc = ads_transfer(tx, rx, (uint16_t)sizeof(tx));
+    if (rc != BSP_OK) {
+        return rc;
+    }
+
+    val = ((int32_t)rx[1] << 16) | ((int32_t)rx[2] << 8) | (int32_t)rx[3];
+    if (val & 0x800000) {
+        val |= (int32_t)0xFF000000;
+    }
+
+    *raw = val;
+    return BSP_OK;
+}
