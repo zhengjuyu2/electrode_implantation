@@ -29,8 +29,11 @@ int bsp_can_set_filter(uint32_t id, uint32_t mask);
 
 int bsp_can_send(const bsp_can_frame_t *f, uint32_t timeout_ms);
 
-/** 超时返回 BSP_ETIMEOUT。 */
+/** 主循环从软件队列取一帧；timeout_ms=0 不等待，超时返回 BSP_ETIMEOUT。 */
 int bsp_can_recv(bsp_can_frame_t *f, uint32_t timeout_ms);
+
+uint32_t bsp_can_rx_dropped(void);
+uint32_t bsp_can_rx_overruns(void);
 
 /** 清除 Bus-Off 并重启控制器。 */
 int bsp_can_busoff_clear(void);

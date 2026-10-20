@@ -139,7 +139,10 @@ app_main_init();    /* 板级 + 电机/伺服/力传初始化 */
 2. `seq` 相同的帧直接丢弃（去重），并回传 `last_seq` 做应用层确认——CAN 的物理 ACK 只说明总线收下，不等于执行。
 3. 判活只看报文到达：收到合法 `COMMAND` 就 `app_system_notify_heartbeat()`，任何业务字段异常都不算通讯中断。
 
-一拍最多取 8 帧（`APP_CAN_RX_BURST`），不做阻塞等待；发送用 2 ms 超时，失败由下一拍重发。
+接收路径是 FDCAN FIFO0 → 接收中断 → BSP 的 16 帧软件环形队列 → 主循环 `app_can_step()`。
+一拍最多从软件队列取 8 帧（`APP_CAN_RX_BURST`），不做阻塞等待；中断里不解析命令、不执行动作。
+队列满丢新帧，软件丢帧数与硬件 FIFO 溢出通知次数可分别由 `bsp_can_rx_dropped()` 和 `bsp_can_rx_overruns()` 查看。
+发送用 2 ms 超时，失败由下一拍重发。
 
 ## 7. 现在没有的
 

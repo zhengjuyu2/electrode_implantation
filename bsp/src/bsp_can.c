@@ -19,8 +19,46 @@
 
 #define CAN_FIFO          FDCAN_RX_FIFO0
 #define CAN_STD_FILTER    0u
+#define CAN_RX_QUEUE_SIZE 16u
 
 static int s_started = 0;
+static volatile bsp_can_frame_t s_rx_queue[CAN_RX_QUEUE_SIZE];
+static volatile uint32_t s_rx_head;
+static volatile uint32_t s_rx_tail;
+static volatile uint32_t s_rx_dropped;
+static volatile uint32_t s_rx_overruns;
+
+static void rx_queue_reset(void)
+{
+    s_rx_head = 0u;
+    s_rx_tail = 0u;
+    s_rx_dropped = 0u;
+    s_rx_overruns = 0u;
+}
+
+static int rx_queue_pop(bsp_can_frame_t *f)
+{
+    uint32_t tail = s_rx_tail;
+    uint32_t head = s_rx_head;
+    volatile const bsp_can_frame_t *slot;
+    uint8_t i;
+
+    if (tail == head) {
+        return BSP_ETIMEOUT;
+    }
+
+    __DMB();
+    slot = &s_rx_queue[tail % CAN_RX_QUEUE_SIZE];
+    f->id = slot->id;
+    f->dlc = slot->dlc;
+    f->is_ext = slot->is_ext;
+    for (i = 0u; i < 8u; i++) {
+        f->data[i] = slot->data[i];
+    }
+    __DMB();
+    s_rx_tail = tail + 1u;
+    return BSP_OK;
+}
 
 /* PCLK1 / (Prescaler × (1 + Seg1 + Seg2)) */
 static uint32_t can_actual_bitrate(void)
@@ -56,6 +94,9 @@ int bsp_can_init(uint32_t bitrate)
     if (bitrate != 0u && can_actual_bitrate() != bitrate) {
         return BSP_EINVAL;
     }
+    if (s_started) {
+        return BSP_OK;
+    }
 
     /* 不匹配的帧直接丢弃（过滤器说了算）；远程帧不接收 */
     if (HAL_FDCAN_ConfigGlobalFilter(&hfdcan1,
@@ -69,7 +110,25 @@ int bsp_can_init(uint32_t bitrate)
         return rc;
     }
 
+    if (HAL_FDCAN_ConfigInterruptLines(&hfdcan1, FDCAN_IT_GROUP_RX_FIFO0,
+                                       FDCAN_INTERRUPT_LINE0) != HAL_OK ||
+        HAL_FDCAN_ConfigRxFifoOverwrite(&hfdcan1, CAN_FIFO,
+                                        FDCAN_RX_FIFO_BLOCKING) != HAL_OK ||
+        HAL_FDCAN_DeactivateNotification(&hfdcan1,
+                                         FDCAN_IT_LIST_RX_FIFO0) != HAL_OK) {
+        return BSP_EBUS;
+    }
+
+    rx_queue_reset();
+
     if (HAL_FDCAN_Start(&hfdcan1) != HAL_OK) {
+        return BSP_EBUS;
+    }
+
+    if (HAL_FDCAN_ActivateNotification(&hfdcan1,
+                                       FDCAN_IT_LIST_RX_FIFO0,
+                                       0u) != HAL_OK) {
+        (void)HAL_FDCAN_Stop(&hfdcan1);
         return BSP_EBUS;
     }
 
@@ -122,7 +181,6 @@ int bsp_can_send(const bsp_can_frame_t *f, uint32_t timeout_ms)
 
 int bsp_can_recv(bsp_can_frame_t *f, uint32_t timeout_ms)
 {
-    FDCAN_RxHeaderTypeDef hdr;
     uint32_t deadline;
 
     if (f == NULL) {
@@ -135,23 +193,81 @@ int bsp_can_recv(bsp_can_frame_t *f, uint32_t timeout_ms)
     deadline = bsp_port_millis() + timeout_ms;
 
     for (;;) {
-        if (HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, CAN_FIFO) > 0u) {
-            break;
+        if (rx_queue_pop(f) == BSP_OK) {
+            return BSP_OK;
         }
-        if ((int32_t)(bsp_port_millis() - deadline) >= 0) {
+        if (timeout_ms == 0u) {
             return BSP_ETIMEOUT;
         }
+        if ((int32_t)(bsp_port_millis() - deadline) >= 0) {
+            break;
+        }
     }
 
-    if (HAL_FDCAN_GetRxMessage(&hfdcan1, CAN_FIFO, &hdr, f->data) != HAL_OK) {
-        return BSP_EBUS;
+    return BSP_ETIMEOUT;
+}
+
+uint32_t bsp_can_rx_dropped(void)
+{
+    return s_rx_dropped;
+}
+
+uint32_t bsp_can_rx_overruns(void)
+{
+    return s_rx_overruns;
+}
+
+void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan,
+                               uint32_t RxFifo0ITs)
+{
+    FDCAN_RxHeaderTypeDef hdr;
+    uint8_t data[64] = {0};
+    uint32_t pending;
+
+    if (hfdcan != &hfdcan1) {
+        return;
     }
 
-    f->id     = hdr.Identifier;
-    f->is_ext = (hdr.IdType == FDCAN_EXTENDED_ID) ? 1u : 0u;
-    f->dlc    = (uint8_t)((hdr.DataLength > 8u) ? 8u : hdr.DataLength);
+    if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0u) {
+        s_rx_overruns++;
+    }
 
-    return BSP_OK;
+    pending = HAL_FDCAN_GetRxFifoFillLevel(hfdcan, CAN_FIFO);
+    while (pending > 0u) {
+        uint32_t head;
+        uint32_t tail;
+        volatile bsp_can_frame_t *slot;
+        uint8_t i;
+
+        if (HAL_FDCAN_GetRxMessage(hfdcan, CAN_FIFO, &hdr, data) != HAL_OK) {
+            break;
+        }
+        pending--;
+
+        if (hdr.FDFormat != FDCAN_CLASSIC_CAN ||
+            hdr.RxFrameType != FDCAN_DATA_FRAME ||
+            hdr.IdType != FDCAN_STANDARD_ID) {
+            continue;
+        }
+
+        head = s_rx_head;
+        tail = s_rx_tail;
+        if ((head - tail) >= CAN_RX_QUEUE_SIZE) {
+            s_rx_dropped++;
+            continue;
+        }
+
+        __DMB();
+        slot = &s_rx_queue[head % CAN_RX_QUEUE_SIZE];
+        slot->id = hdr.Identifier;
+        slot->dlc = (uint8_t)((hdr.DataLength > 8u) ? 8u : hdr.DataLength);
+        slot->is_ext = (hdr.IdType == FDCAN_EXTENDED_ID) ? 1u : 0u;
+        for (i = 0u; i < 8u; i++) {
+            slot->data[i] = (i < slot->dlc) ? data[i] : 0u;
+        }
+        __DMB();
+        s_rx_head = head + 1u;
+    }
 }
 
 int bsp_can_busoff_clear(void)

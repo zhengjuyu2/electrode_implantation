@@ -26,9 +26,22 @@ bsp/port/      私有：CubeMX 不做的事集中于此——共享总线初始�
 | `bsp_motor` | **已实现**：`COAST/BRAKE/FORWARD/REVERSE` 四态 + `nSLEEP`；引脚取 `main.h` 的 `MOTOR_IN1/IN2/SLP`（CubeMX 已配为推挽输出） |
 | `bsp_servo` | **已实现**：USART3 921600，`55 AA \| LEN \| ID \| CMD \| REG \| PAYLOAD \| CKSUM`；`extend/read_status/stop/ping`，帧解析在中断里逐字节进行 |
 | `bsp_ads1220` | **已实现**：SPI1 Mode1/2.25 MHz，RESET→WREG(0x0C/0xA4/0xC0)→回读校验，600 SPS 连续，DRDY 轮询取 24 位 |
-| `bsp_can` | **已实现**：500 kbit/s 核对、1 条标准帧过滤器（默认接收全部）、发送等 TX 空位、Bus-Off 重启；扩展帧未分配过滤器故不支持 |
+| `bsp_can` | **已实现**：500 kbit/s 核对、1 条标准帧过滤器（默认接收全部）、FIFO0 接收中断入 16 帧软件队列、主循环出队、发送等 TX 空位、Bus-Off 重启；扩展帧未分配过滤器故不支持 |
 | `bsp_imu` | **已实现**：LSM6DSO（0x6A/0x6B 自适配）+ LIS2MDL（0x1E，可选），104 Hz、±2 g、250 dps |
 | `bsp_oled` / `bsp_button` / `bsp_rotary` | 占位，主控板专用 |
+
+## CAN 接收模型
+
+CubeMX 负责启用 `FDCAN1_IT0_IRQn`，并生成调用 `HAL_FDCAN_IRQHandler(&hfdcan1)` 的 IRQ 入口。
+`bsp_can_init()` 将 FIFO0 中断映射到 IT0，并开启新帧、FIFO 满和消息丢失通知。
+
+`HAL_FDCAN_RxFifo0Callback()` 每次最多搬运入口时 FIFO0 内的 3 帧，放入可容纳 16 帧的静态环形队列。
+中断只搬运报文，协议解析与执行留在主循环；`bsp_can_recv(&frame, 0u)` 从软件队列取一帧，队列为空立即返回 `BSP_ETIMEOUT`。
+队列采用单生产者（CAN 中断）、单消费者（主循环）模型，不能在其他中断或多个任务中同时调用接收接口。
+
+软件队列满时保留已有帧、丢弃新帧，并继续释放硬件 FIFO。`bsp_can_rx_dropped()` 返回软件队列满导致的丢帧数；
+`bsp_can_rx_overruns()` 返回硬件 FIFO0 消息丢失通知次数（同次通知可能对应多帧丢失）。两者在首次成功初始化前清零，Bus-Off 重启保留累计值。
+缓存只能吸收短时突发，持续接收速率仍须低于主循环消费能力。
 
 ## 编译校验
 
