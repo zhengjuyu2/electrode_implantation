@@ -34,7 +34,8 @@ typedef enum {
     APP_FAULT_FORCE = 1,      /**< 超力（人工复位） */
     APP_FAULT_COMM = 2,       /**< 通讯丢失（心跳恢复后自动复位） */
     APP_FAULT_SERVO = 3,      /**< 伺服无应答 */
-    APP_FAULT_SELFTEST = 4    /**< 自检失败（ADC / 力传） */
+    APP_FAULT_SELFTEST = 4,   /**< 自检失败（ADC / 力传） */
+    APP_FAULT_ESTOP = 5
 } app_fault_t;
 
 typedef enum {

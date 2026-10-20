@@ -25,6 +25,8 @@
 #define REG_STOP          0x001Au
 #define STATUS_PAYLOAD    12u
 #define FRAME_MAX         (STATUS_PAYLOAD + 8u)
+#define PARSER_TIMEOUT_MS 2u
+#define TX_TIMEOUT_MS     50u
 
 typedef enum {
     PS_SOF = 0,
@@ -49,11 +51,23 @@ static struct {
     uint16_t           sum;
     uint8_t            payload[STATUS_PAYLOAD];
     uint8_t            plen;
+    uint32_t           last_byte_ms;
 
     /* 与调用方的握手 */
     volatile uint8_t   done;
+    volatile uint8_t   waiting;
+    volatile uint8_t   tx_busy;
     uint8_t            expect_cmd;
+    uint16_t           expect_reg;
     bsp_servo_status_t status;
+    uint8_t            tx_buf[FRAME_MAX];
+    uint8_t            active;
+    uint8_t            stop_pending;
+    uint8_t            tx_is_stop;
+    uint32_t           started_ms;
+    uint32_t           timeout_ms;
+    uint32_t           tx_started_ms;
+    int                result;
 } s;
 
 static void parser_reset(void)
@@ -81,6 +95,14 @@ static void status_from_payload(bsp_servo_status_t *out)
 /* 中断上下文调用：必须短。 */
 static void servo_feed_byte(uint8_t c)
 {
+    uint32_t now_ms = bsp_port_millis();
+
+    if ((s.first_sof != 0u || s.st != PS_SOF) &&
+        (uint32_t)(now_ms - s.last_byte_ms) > PARSER_TIMEOUT_MS) {
+        parser_reset();
+    }
+    s.last_byte_ms = now_ms;
+
     switch (s.st) {
     case PS_SOF:
         if (c == 0x55u || c == 0xAAu) {
@@ -150,9 +172,11 @@ static void servo_feed_byte(uint8_t c)
         break;
 
     case PS_CKSUM:
-        if (!s.done && s.id == SERVO_ID && s.cmd == s.expect_cmd &&
+        if (s.waiting && !s.done && s.id == SERVO_ID && s.cmd == s.expect_cmd &&
+            s.reg == s.expect_reg &&
             (uint8_t)s.sum == c && s.plen == STATUS_PAYLOAD) {
             status_from_payload(&s.status);
+            __DMB();
             s.done = 1;
         }
         parser_reset();
@@ -198,46 +222,129 @@ static uint8_t build_frame(uint8_t *buf, uint8_t cmd, uint16_t reg,
     return (uint8_t)(n + 8u);
 }
 
-static int send_and_wait(uint8_t cmd, uint16_t reg, const uint8_t *pl, uint8_t n,
-                         bsp_servo_status_t *st, uint32_t timeout_ms)
+static int transmit_frame(uint8_t cmd, uint16_t reg, const uint8_t *pl, uint8_t n)
 {
-    uint8_t  buf[FRAME_MAX];
-    uint8_t  len;
-    uint32_t deadline;
+    uint8_t len = build_frame(s.tx_buf, cmd, reg, pl, n);
+    HAL_StatusTypeDef rc;
 
-    len = build_frame(buf, cmd, reg, pl, n);
-
-    s.expect_cmd = cmd;
-    s.done = 0;
-
-    if (HAL_UART_Transmit(&huart3, buf, len, 50u) != HAL_OK) {
-        return BSP_EBUS;
-    }
-
-    deadline = bsp_port_millis() + timeout_ms;
-    while (s.done == 0u) {
-        if ((int32_t)(bsp_port_millis() - deadline) >= 0) {
-            return BSP_ETIMEOUT;
-        }
-        bsp_port_delay_ms(1u);
-    }
-
-    if (st != NULL) {
-        *st = s.status;
+    s.tx_started_ms = bsp_port_millis();
+    s.tx_is_stop = (cmd == CMD_WR_REGISTER && reg == REG_STOP) ? 1u : 0u;
+    s.tx_busy = 1u;
+    rc = HAL_UART_Transmit_IT(&huart3, s.tx_buf, len);
+    if (rc != HAL_OK) {
+        s.tx_busy = 0u;
+        return (rc == HAL_BUSY) ? BSP_EBUSY : BSP_EBUS;
     }
     return BSP_OK;
+}
+
+static int start_request(uint8_t cmd, uint16_t reg, const uint8_t *pl, uint8_t n,
+                         uint32_t timeout_ms)
+{
+    uint32_t primask;
+    int rc;
+
+    if (s.active || s.stop_pending || s.tx_busy) {
+        return BSP_EBUSY;
+    }
+
+    primask = __get_PRIMASK();
+    __disable_irq();
+    parser_reset();
+    s.expect_cmd = cmd;
+    s.expect_reg = reg;
+    s.done = 0u;
+    s.waiting = 1u;
+    s.active = 1u;
+    s.result = BSP_EBUSY;
+    s.started_ms = bsp_port_millis();
+    s.timeout_ms = (timeout_ms != 0u) ? timeout_ms : BSP_SERVO_DEFAULT_TIMEOUT;
+    rc = transmit_frame(cmd, reg, pl, n);
+    if (rc != BSP_OK) {
+        s.waiting = 0u;
+        s.active = 0u;
+    }
+    __set_PRIMASK(primask);
+    return rc;
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART3) {
+        s.tx_busy = 0u;
+    }
+}
+
+void bsp_servo_step(void)
+{
+    uint32_t now_ms = bsp_port_millis();
+
+    if (s.tx_busy && (uint32_t)(now_ms - s.tx_started_ms) >= TX_TIMEOUT_MS) {
+        (void)HAL_UART_AbortTransmit(&huart3);
+        s.tx_busy = 0u;
+        if (s.tx_is_stop) {
+            s.stop_pending = 1u;
+        }
+        if (s.active && s.result == BSP_EBUSY) {
+            s.waiting = 0u;
+            s.result = BSP_EBUS;
+        }
+    }
+
+    if (s.stop_pending) {
+        if (!s.tx_busy) {
+            const uint8_t pl[2] = { 0x01u, 0x00u };
+            if (transmit_frame(CMD_WR_REGISTER, REG_STOP, pl, 2u) == BSP_OK) {
+                s.stop_pending = 0u;
+            }
+        }
+        return;
+    }
+
+    if (s.active && s.result == BSP_EBUSY) {
+        if (s.done && !s.tx_busy) {
+            s.waiting = 0u;
+            __DMB();
+            s.result = BSP_OK;
+        } else if ((uint32_t)(now_ms - s.started_ms) >= s.timeout_ms) {
+            s.waiting = 0u;
+            s.result = BSP_ETIMEOUT;
+        }
+    }
+}
+
+int bsp_servo_result(bsp_servo_status_t *st)
+{
+    int rc;
+
+    if (!s.active) {
+        return BSP_EINVAL;
+    }
+    rc = s.result;
+    if (rc == BSP_EBUSY) {
+        return rc;
+    }
+    if (rc == BSP_OK && st != NULL) {
+        *st = s.status;
+    }
+    s.active = 0u;
+    return rc;
 }
 
 int bsp_servo_init(void)
 {
     parser_reset();
-    s.done = 0;
+    s.done = 0u;
+    s.waiting = 0u;
+    s.tx_busy = 0u;
+    s.active = 0u;
+    s.stop_pending = 0u;
     s.expect_cmd = 0u;
     return bsp_port_uart3_rx_start(servo_feed_byte);
 }
 
 int bsp_servo_extend(uint16_t speed, uint16_t pos,
-                     bsp_servo_status_t *st, uint32_t timeout_ms)
+                     uint32_t timeout_ms)
 {
     uint8_t pl[10];
 
@@ -253,28 +360,25 @@ int bsp_servo_extend(uint16_t speed, uint16_t pos,
     pl[8] = (uint8_t)(pos & 0xFFu);
     pl[9] = (uint8_t)(pos >> 8);
 
-    return send_and_wait(CMD_WR_REGISTER, REG_MOTION, pl, (uint8_t)sizeof(pl),
-                         st, (timeout_ms != 0u) ? timeout_ms : BSP_SERVO_DEFAULT_TIMEOUT);
+    return start_request(CMD_WR_REGISTER, REG_MOTION, pl, (uint8_t)sizeof(pl),
+                         timeout_ms);
 }
 
-int bsp_servo_read_status(bsp_servo_status_t *st, uint32_t timeout_ms)
+int bsp_servo_read_status(uint32_t timeout_ms)
 {
-    return send_and_wait(CMD_RD_STATUS, 0u, NULL, 0u, st,
-                         (timeout_ms != 0u) ? timeout_ms : BSP_SERVO_DEFAULT_TIMEOUT);
+    return start_request(CMD_RD_STATUS, 0u, NULL, 0u, timeout_ms);
 }
 
 int bsp_servo_stop(void)
 {
-    const uint8_t pl[2] = { 0x01u, 0x00u };
-    uint8_t buf[FRAME_MAX];
-    uint8_t len = build_frame(buf, CMD_WR_REGISTER, REG_STOP, pl, 2u);
-
-    return (HAL_UART_Transmit(&huart3, buf, len, 50u) == HAL_OK) ? BSP_OK : BSP_EBUS;
+    s.waiting = 0u;
+    s.active = 0u;
+    s.stop_pending = 1u;
+    bsp_servo_step();
+    return BSP_OK;
 }
 
 int bsp_servo_ping(void)
 {
-    int rc = bsp_servo_read_status(NULL, 100u);
-
-    return (rc == BSP_ETIMEOUT) ? BSP_ENODEV : rc;
+    return bsp_servo_read_status(100u);
 }

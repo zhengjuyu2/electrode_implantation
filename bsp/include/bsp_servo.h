@@ -42,23 +42,17 @@ typedef struct {
 /** 打开 USART3 的接收中断并复位解析器。 */
 int bsp_servo_init(void);
 
-/**
- * @brief 运动到指定位置。
- * @param speed 0–BSP_SERVO_SPEED_MAX
- * @param pos   0–BSP_SERVO_POS_MAX
- * @param st    非 NULL 时回填应答里的状态
- */
 int bsp_servo_extend(uint16_t speed, uint16_t pos,
-                     bsp_servo_status_t *st, uint32_t timeout_ms);
+                     uint32_t timeout_ms);
 
-/** 读一次状态（0x30）。 */
-int bsp_servo_read_status(bsp_servo_status_t *st, uint32_t timeout_ms);
+int bsp_servo_read_status(uint32_t timeout_ms);
 
-/** 停止（0x32 / REG 0x001A），不等待应答。 */
 int bsp_servo_stop(void);
 
-/** 供 NODE_INIT 自检：无应答返回 BSP_ENODEV。 */
 int bsp_servo_ping(void);
+
+void bsp_servo_step(void);
+int bsp_servo_result(bsp_servo_status_t *st);
 
 #ifdef __cplusplus
 }
