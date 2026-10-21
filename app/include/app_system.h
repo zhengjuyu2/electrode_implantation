@@ -44,6 +44,7 @@ typedef enum {
     APP_EV_CMD_TARGET,
     APP_EV_CMD_MOTOR,
     APP_EV_CMD_ESTOP,
+    APP_EV_CMD_STOP,
     APP_EV_HEARTBEAT,
     APP_EV_RESET
 } app_ev_type_t;

@@ -6,7 +6,7 @@
  *   COB-ID = 功能码 << 7 | 节点号
  *     0x080+n EMCY      从控 -> 主控，事件触发 + FAULT 期间每 100 ms 重发
  *     0x180+n STATUS    从控 -> 主控，100 Hz
- *     0x200+n COMMAND   主控 -> 从控，100 Hz（n = 0 为广播）
+ *     0x200+n COMMAND   主控 -> 从控，100 Hz（n = 0 为广播；cmd=5 为普通 STOP）
  *     0x700+n HEARTBEAT 从控 -> 主控，100 Hz
  *   全部小端；力用 mN（i16），位置/速度用伺服原始码（i16）。
  *
@@ -41,6 +41,7 @@
 #define CAN_CMD_TARGET       2u
 #define CAN_CMD_ESTOP        3u
 #define CAN_CMD_RESET        4u
+#define CAN_CMD_STOP         5u
 
 /* COMMAND.flags */
 #define CAN_FLAG_MOTOR_KEY   0x01u
@@ -187,6 +188,11 @@ static void handle_command(const bsp_can_frame_t* f, uint32_t now_ms)
 
     case CAN_CMD_ESTOP:
         ev.type = APP_EV_CMD_ESTOP;
+        post_event(&ev);
+        break;
+
+    case CAN_CMD_STOP:
+        ev.type = APP_EV_CMD_STOP;
         post_event(&ev);
         break;
 
