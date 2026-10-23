@@ -27,7 +27,7 @@ bsp/port/      私有：CubeMX 不做的事集中于此——共享总线初始�
 | `bsp_servo` | **已实现**：USART3 921600，`55 AA \| LEN \| ID \| CMD \| REG \| PAYLOAD \| CKSUM`；中断发送、异步请求/应答，帧解析在中断里逐字节进行，字节间隔超过 2 ms 自动复位 |
 | `bsp_ads1220` | **已实现**：SPI1 Mode1/2.25 MHz，RESET→WREG(0x0C/0xA4/0xC0)→回读校验，600 SPS 连续，DRDY 轮询取 24 位 |
 | `bsp_can` | **已实现**：500 kbit/s 核对、1 条标准帧过滤器（默认接收全部）、FIFO0 接收中断入 16 帧软件队列、主循环出队、发送等 TX 空位、Bus-Off 重启；扩展帧未分配过滤器故不支持 |
-| `bsp_imu` | **已实现**：LSM6DSO（0x6A/0x6B 自适配）+ LIS2MDL（0x1E，可选），104 Hz、±2 g、250 dps |
+| `bsp_imu` | **已实现**：ST 官方 LSM6DSO 驱动（0x6A/0x6B 自适配）+ LIS2MDL（0x1E，可选），104 Hz、±2 g、250 dps |
 | `bsp_oled` / `bsp_button` / `bsp_rotary` | 占位，主控板专用 |
 
 ## 伺服异步请求模型
@@ -76,6 +76,61 @@ CubeMX 负责启用 `FDCAN1_IT0_IRQn`，并生成调用 `HAL_FDCAN_IRQHandler(&h
 当前 Keil AC5 工程未启用 MicroLIB，port 文件同时提供关闭半主机模式所需的 stdout 与退出适配。
 输出是阻塞式逐字节发送，单字节超时 10 ms；只在主循环中少量打印，ISR 中调用会返回 `EOF`，不发送数据。
 当前没有独立的 `bsp_log` 或日志等级模块。
+
+## LSM6DSO 六轴打印测试
+
+官方驱动以 Git 子模块放在 `Drivers/lsm6dso-pid`，来源为
+<https://github.com/STMicroelectronics/lsm6dso-pid>，当前固定版本
+`b45daae59111e8856544e7d2b832ad684e3d799e`，许可证见其 `LICENSE`。
+重新克隆本工程时使用 `git clone --recurse-submodules`；已有工程执行
+`git submodule update --init --recursive`。Keil 工程已加入驱动源文件和头文件路径。
+
+`app/include/app_config.h` 的 `APP_IMU_PRINT_TEST_ENABLE` 当前为 `1`：
+`main.c` 运行独立的 IMU 测试，不调用应用状态机、力采样和 CAN 任务。
+GPIO 初始化保持电机休眠；测试不发送伺服命令。恢复完整应用时将此开关改为 `0`。
+`APP_IMU_ENABLE` 仍为 `0`，本测试不启用尚未实现的重力补偿。
+
+初始化探测 I2C1 上的 7 位地址 `0x6A`、`0x6B`，确认 `WHO_AM_I=0x6C`，
+执行软件复位（最多等待 100 ms）、关闭 I3C、打开 BDU 和地址自增，设置
+104 Hz、±2 g、±250 °/s。`bsp_imu_data_ready()` 在加速度和角速度均就绪时
+返回 `BSP_OK`，尚未就绪返回 `BSP_EBUSY`，总线失败返回对应错误码。
+BSP 对外单位仍为加速度 m/s²、角速度 °/s。
+
+业务层只需包含 `bsp_imu.h`，无需包含 ST 驱动头文件或操作 HAL。调用方式：
+
+```c
+bsp_imu_motion_t sample;
+int rc = bsp_imu_read_motion(&sample);
+if (rc == BSP_OK) {
+    consume_motion(sample.accel_mps2, sample.gyro_dps, sample.timestamp_ms);
+}
+```
+
+先在总线和 `bsp_board_init()` 初始化完成后调用一次 `bsp_imu_init()`，随后主循环
+轮询 `bsp_imu_read_motion()`。此接口内部检查两路数据就绪位，从 `0x22` 起连续读
+12 字节六轴数据并换算单位，不依赖可选磁力计或温度读取；`timestamp_ms` 是读取完成
+时的毫秒时间，并非传感器内部采样时间。BDU 防止单轴高低字节撕裂，不保证两种传感器
+采样时刻完全相同。
+
+返回 `BSP_EBUSY` 表示新的一组六轴数据尚未就绪，无需阻塞等待；未初始化返回
+`BSP_ENODEV`，空指针返回 `BSP_EINVAL`，I²C 错误或超时返回 `BSP_EBUS` /
+`BSP_ETIMEOUT`。只有成功时更新调用方输出。单独的加速度、角速度及原有全量读取
+接口继续保留；当前打印测试也通过这一组六轴接口读取。
+
+USART1：PA9/TX、PA10/RX，115200、8N1。每 200 ms 检查就绪位并打印一组数据：
+
+```text
+LSM6DSO init OK: WHO_AM_I=0x6C, ODR=104Hz, FS=2g/250dps
+220 ms accel[mg]=5,-12,998 gyro[mdps]=105,-70,35
+```
+
+打印使用整数，避免依赖 `printf` 浮点格式支持；1000 mg = 1 g，1000 mdps = 1 °/s。
+静止时加速度向量模长应约 1000 mg、角速度接近 0；翻转板子时重力分量应随轴变化，
+转动时对应轴角速度应变化。初始化或读取失败会打印 BSP 返回码。
+初始化失败后保持测试空闲，排查连接后复位重试。
+
+I2C1 为 PA15/SCL、PB7/SDA，需要硬件上拉；LSM6DSO 的 CS 在 I²C 模式下必须为高，
+SA0 决定地址。磁力计为可选件，不影响本次六轴打印。
 
 ## 编译校验
 

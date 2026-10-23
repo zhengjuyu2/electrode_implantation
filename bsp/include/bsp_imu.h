@@ -15,6 +15,12 @@ extern "C" {
 #endif
 
 typedef struct {
+    float accel_mps2[3];
+    float gyro_dps[3];
+    uint32_t timestamp_ms;
+} bsp_imu_motion_t;
+
+typedef struct {
     float accel_mps2[3];  /* x, y, z */
     float gyro_dps[3];    /* x, y, z */
     float mag_ut[3];      /* x, y, z */
@@ -23,6 +29,10 @@ typedef struct {
 
 /** 读 WHO_AM_I 自检，不符返回 BSP_ENODEV。 */
 int bsp_imu_init(void);
+
+int bsp_imu_data_ready(void);
+
+int bsp_imu_read_motion(bsp_imu_motion_t *out);
 
 /** 一次读完六轴 + 磁 + 温度。 */
 int bsp_imu_read(bsp_imu_sample_t *out);

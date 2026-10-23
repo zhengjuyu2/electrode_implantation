@@ -27,6 +27,10 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "app_main.h"
+#include "app_config.h"
+#include "bsp_board.h"
+#include "bsp_imu.h"
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -58,6 +62,57 @@ void SystemClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+#if APP_IMU_PRINT_TEST_ENABLE
+static int s_imu_test_init_rc = BSP_ENODEV;
+static uint32_t s_imu_test_last_ms;
+
+static void imu_print_test_init(void)
+{
+  (void)bsp_board_init();
+  printf("\r\nLSM6DSO print test: I2C1, probing 0x6A/0x6B\r\n");
+  s_imu_test_init_rc = bsp_imu_init();
+  s_imu_test_last_ms = bsp_millis();
+  if (s_imu_test_init_rc != BSP_OK) {
+    printf("LSM6DSO init failed: rc=%d\r\n", s_imu_test_init_rc);
+    return;
+  }
+  printf("LSM6DSO init OK: WHO_AM_I=0x6C, ODR=104Hz, FS=2g/250dps\r\n");
+  printf("Output: accel[mg] XYZ, gyro[mdps] XYZ; 1000mg=1g, 1000mdps=1dps\r\n");
+}
+
+static void imu_print_test_step(void)
+{
+  uint32_t now = bsp_millis();
+  bsp_imu_motion_t sample;
+  int32_t accel_mg[3];
+  int32_t gyro_mdps[3];
+  int rc;
+
+  bsp_delay_ms(1u);
+  if (s_imu_test_init_rc != BSP_OK ||
+      (uint32_t)(now - s_imu_test_last_ms) < APP_IMU_PRINT_PERIOD_MS) {
+    return;
+  }
+  s_imu_test_last_ms = now;
+  rc = bsp_imu_read_motion(&sample);
+  if (rc == BSP_EBUSY) {
+    printf("LSM6DSO: waiting for accel/gyro data\r\n");
+    return;
+  }
+  if (rc != BSP_OK) {
+    printf("LSM6DSO read failed: rc=%d\r\n", rc);
+    return;
+  }
+  for (uint8_t axis = 0; axis < 3u; axis++) {
+    accel_mg[axis] = (int32_t)(sample.accel_mps2[axis] * (1000.0f / 9.80665f));
+    gyro_mdps[axis] = (int32_t)(sample.gyro_dps[axis] * 1000.0f);
+  }
+  printf("%lu ms accel[mg]=%ld,%ld,%ld gyro[mdps]=%ld,%ld,%ld\r\n",
+         (unsigned long)sample.timestamp_ms,
+         (long)accel_mg[0], (long)accel_mg[1], (long)accel_mg[2],
+         (long)gyro_mdps[0], (long)gyro_mdps[1], (long)gyro_mdps[2]);
+}
+#endif
 
 /* USER CODE END 0 */
 
@@ -96,7 +151,11 @@ int main(void)
   MX_SPI1_Init();
   MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
+#if APP_IMU_PRINT_TEST_ENABLE
+  imu_print_test_init();
+#else
   app_main_init();    /* 板级 + 电机/伺服/力传初始化 */
+#endif
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -108,7 +167,11 @@ int main(void)
     /* USER CODE BEGIN 3 */
     /* 裸机主循环：每调用一次推进一拍，内部自己控 10 ms 节拍并让出 1 ms。
        四个 step（力采样 / 状态机 / CAN / IMU）都在这里面顺序执行。 */
+#if APP_IMU_PRINT_TEST_ENABLE
+    imu_print_test_step();
+#else
     app_main_loop();
+#endif
   }
   /* USER CODE END 3 */
 }
