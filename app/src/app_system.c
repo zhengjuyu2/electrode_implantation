@@ -267,6 +267,18 @@ static void handle_event(const app_event_t *ev, uint32_t now_ms)
         }
         break;
 
+    case APP_EV_CMD_STOP:
+        if (s_state == APP_NODE_ACTIVE) {
+            s_target_dirty = false;
+            s_servo_pending = false;
+            set_state(APP_NODE_ARMED, now_ms);
+        } else if (s_state == APP_NODE_ARMED) {
+            s_target_dirty = false;
+            s_servo_pending = false;
+            (void)bsp_servo_stop();
+        }
+        break;
+
     case APP_EV_HEARTBEAT:
         (void)app_system_notify_heartbeat(now_ms);
         break;

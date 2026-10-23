@@ -16,6 +16,8 @@
 #include "bsp_port.h"
 #include "bsp_ads1220.h"
 
+#include <stdio.h>
+
 #define ADS_CMD_RESET        0x06u
 #define ADS_CMD_START_SYNC   0x08u
 #define ADS_CMD_POWERDOWN    0x02u
@@ -33,7 +35,7 @@
 #define CS_LOW()  HAL_GPIO_WritePin(ADS_CS_GPIO_Port, ADS_CS_Pin, GPIO_PIN_RESET)
 #define CS_HIGH() HAL_GPIO_WritePin(ADS_CS_GPIO_Port, ADS_CS_Pin, GPIO_PIN_SET)
 
-/* CS 拉低到第一个 SCLK 之间需要 ≥ 100 ns（tCSS） */
+ /* CS 拉低到第一个 SCLK 之间需要 ≥ 100 ns（tCSS） */
 static void cs_settle(void)
 {
     for (volatile uint32_t i = 0; i < ADS_CS_SETTLE_NOP; i++) {
@@ -41,7 +43,7 @@ static void cs_settle(void)
     }
 }
 
-static int ads_transfer(const uint8_t *tx, uint8_t *rx, uint16_t len)
+static int ads_transfer(const uint8_t* tx, uint8_t* rx, uint16_t len)
 {
     HAL_StatusTypeDef st;
 
@@ -49,9 +51,10 @@ static int ads_transfer(const uint8_t *tx, uint8_t *rx, uint16_t len)
     cs_settle();
 
     if (rx != NULL) {
-        st = HAL_SPI_TransmitReceive(&hspi1, (uint8_t *)tx, rx, len, ADS_SPI_TIMEOUT_MS);
-    } else {
-        st = HAL_SPI_Transmit(&hspi1, (uint8_t *)tx, len, ADS_SPI_TIMEOUT_MS);
+        st = HAL_SPI_TransmitReceive(&hspi1, (uint8_t*)tx, rx, len, ADS_SPI_TIMEOUT_MS);
+    }
+    else {
+        st = HAL_SPI_Transmit(&hspi1, (uint8_t*)tx, len, ADS_SPI_TIMEOUT_MS);
     }
 
     CS_HIGH();
@@ -71,16 +74,18 @@ int bsp_ads1220_init(void)
     const uint8_t cfg[4] = { ADS_CMD_WREG_ALL, ADS_REG0, ADS_REG1, ADS_REG2 };
     int rc;
 
-    CS_HIGH();
+    CS_LOW();
 
     rc = ads_send_cmd(ADS_CMD_RESET);
     if (rc != BSP_OK) {
+        printf("send cmd failed!\r\n");
         return rc;
     }
     bsp_port_delay_ms(1u);
 
     rc = ads_transfer(cfg, NULL, (uint16_t)sizeof(cfg));
     if (rc != BSP_OK) {
+        printf("send cfg failed!\r\n");
         return rc;
     }
     bsp_port_delay_ms(1u);
@@ -90,15 +95,21 @@ int bsp_ads1220_init(void)
 
 int bsp_ads1220_ping(void)
 {
+    printf("ads1220 ping!\r\n");
     const uint8_t tx[4] = { ADS_CMD_RREG_ALL, 0x00u, 0x00u, 0x00u };
     uint8_t rx[4] = { 0 };
     int rc = ads_transfer(tx, rx, (uint16_t)sizeof(tx));
 
     if (rc != BSP_OK) {
+        printf("ads1220 ping SPI failed: rc=%d, error=0x%08lX\r\n",
+               rc, (unsigned long)HAL_SPI_GetError(&hspi1));
         return rc;
     }
 
     if (rx[1] != ADS_REG0 || rx[2] != ADS_REG1 || rx[3] != ADS_REG2) {
+        printf("ads1220 ping failed: REG0..2=%02X %02X %02X, expected=%02X %02X %02X\r\n",
+               (unsigned int)rx[1], (unsigned int)rx[2], (unsigned int)rx[3],
+               (unsigned int)ADS_REG0, (unsigned int)ADS_REG1, (unsigned int)ADS_REG2);
         return BSP_ENODEV;
     }
 
@@ -128,7 +139,7 @@ int bsp_ads1220_wait_drdy(uint32_t timeout_ms)
     return BSP_OK;
 }
 
-int bsp_ads1220_read_raw(int32_t *raw, uint32_t timeout_ms)
+int bsp_ads1220_read_raw(int32_t* raw, uint32_t timeout_ms)
 {
     const uint8_t tx[4] = { ADS_CMD_RDATA, 0x00u, 0x00u, 0x00u };
     uint8_t rx[4] = { 0 };
