@@ -49,6 +49,8 @@
 /* 0 = 空实现（当前）：不采样、不参与力判据，力判据仍是单点去皮。
    1 = 启用：采 LSM6DSO/LIS2MDL，算重力方向，供 app_force 做重力补偿。 */
 #define APP_IMU_ENABLE                0
+#define APP_IMU_PRINT_TEST_ENABLE     1
+#define APP_IMU_PRINT_PERIOD_MS       200u
 #define APP_IMU_PERIOD_MS             10u      /* 与主循环同拍；启用后先跑 100 Hz */
 #define APP_IMU_FILTER_ALPHA          0.98f    /* 互补滤波系数 @100 Hz，时间常数约 0.5 s */
 
