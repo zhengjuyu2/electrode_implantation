@@ -30,12 +30,7 @@ void app_main_init(void);
  */
 void app_main_loop(void);
 
-/**
- * @name 未实现的阶段（占位）
- * 这两个 step 由后续的 CAN 报文与 IMU 采样替换；目前是空实现，
- * 保证主循环结构已经完整。实现时删掉 `app_main.c` 末尾的空桩即可。
- * @{
- */
+/** @name 主循环周期阶段 @{ */
 void app_can_step(uint32_t now_ms);
 void app_imu_step(uint32_t now_ms);
 /** @} */

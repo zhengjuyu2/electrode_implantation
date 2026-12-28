@@ -35,6 +35,7 @@ void _ttywrch(int character)
 
 static bsp_port_rx_byte_fn s_uart3_rx_fn = NULL;
 static uint8_t             s_uart3_rx_byte;
+static volatile uint32_t   s_uart3_error_flags;
 
 int fputc(int character, FILE *stream)
 {
@@ -71,8 +72,14 @@ void bsp_port_delay_ms(uint32_t ms)
 int bsp_port_uart3_rx_start(bsp_port_rx_byte_fn fn)
 {
     s_uart3_rx_fn = fn;
+    s_uart3_error_flags = HAL_UART_GetError(&huart3);
     return (HAL_UART_Receive_IT(&huart3, &s_uart3_rx_byte, 1) == HAL_OK)
                ? BSP_OK : BSP_EBUS;
+}
+
+uint32_t bsp_port_uart3_error_flags(void)
+{
+    return s_uart3_error_flags;
 }
 
 /* ADS1220 的 DRDY 是低有效（有数据时拉低）；这里只做电平读取，
@@ -91,6 +98,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         return;
     }
 
+    s_uart3_error_flags |= HAL_UART_GetError(huart);
     (void)HAL_UART_Receive_IT(huart, &s_uart3_rx_byte, 1);
 
     if (s_uart3_rx_fn != NULL) {
@@ -102,6 +110,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == USART3) {
+        s_uart3_error_flags |= HAL_UART_GetError(huart);
         (void)HAL_UART_Receive_IT(huart, &s_uart3_rx_byte, 1);
     }
 }

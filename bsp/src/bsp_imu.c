@@ -20,33 +20,32 @@
 #include "bsp_imu.h"
 #include "bsp_port.h"
 #include "lsm6dso_reg.h"
+#include "lis2mdl_reg.h"
+#include <stdio.h>
 
 #define LSM6DSO_ADDR_A     0x6Au
 #define LSM6DSO_ADDR_B     0x6Bu
 #define LIS2MDL_ADDR       0x1Eu
 #define I2C_TIMEOUT_MS     10u
 #define IMU_RESET_TIMEOUT_MS 100u
+#define MAG_SELF_TEST_SAMPLES 50u
+#define MAG_SELF_TEST_TIMEOUT_MS 3000u
+#define MAG_SELF_TEST_MIN_UT 1.5f
+#define MAG_SELF_TEST_MAX_UT 50.0f
 
-#define LIS2MDL_WHO_AM_I   0x4Fu
-#define LIS2MDL_ID         0x40u
-#define LIS2MDL_CFG_A      0x60u
-#define LIS2MDL_CFG_C      0x62u
-#define LIS2MDL_OUTX_L     0x68u
-
-/* CFG_REG_A = 0x8C：温度补偿、100 Hz、连续测量；CFG_REG_C = 0x10：BDU */
-#define LIS2MDL_CFG_A_VAL  0x8Cu
-#define LIS2MDL_CFG_C_VAL  0x10u
-
-#define MAG_UT_PER_LSB     0.15f
 #define GRAVITY            9.80665f
 
 static uint8_t s_accel_addr;
 static uint8_t s_have_accel;
 static uint8_t s_have_mag;
+static uint8_t s_mag_addr = LIS2MDL_ADDR;
 static stmdev_ctx_t s_lsm6dso_ctx;
+static stmdev_ctx_t s_lis2mdl_ctx;
+static uint8_t s_probe_log_seen;
+static uint32_t s_probe_log_ms;
 
-static int32_t lsm6dso_bus_write(void *handle, uint8_t reg,
-                               const uint8_t *data, uint16_t len)
+static int32_t imu_bus_write(void *handle, uint8_t reg,
+                             const uint8_t *data, uint16_t len)
 {
     uint8_t addr = *(uint8_t *)handle;
     HAL_StatusTypeDef status = HAL_I2C_Mem_Write(&hi2c1, (uint16_t)(addr << 1), reg,
@@ -57,18 +56,6 @@ static int32_t lsm6dso_bus_write(void *handle, uint8_t reg,
         return BSP_OK;
     }
     return (status == HAL_TIMEOUT) ? BSP_ETIMEOUT : BSP_EBUS;
-}
-
-static int i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t val)
-{
-    HAL_StatusTypeDef st = HAL_I2C_Mem_Write(&hi2c1, (uint16_t)(addr << 1), reg,
-                                             I2C_MEMADD_SIZE_8BIT, &val, 1u,
-                                             I2C_TIMEOUT_MS);
-
-    if (st == HAL_OK) {
-        return BSP_OK;
-    }
-    return (st == HAL_TIMEOUT) ? BSP_ETIMEOUT : BSP_EBUS;
 }
 
 static int i2c_read_regs(uint8_t addr, uint8_t reg, uint8_t *buf, uint16_t len)
@@ -83,10 +70,22 @@ static int i2c_read_regs(uint8_t addr, uint8_t reg, uint8_t *buf, uint16_t len)
     return (st == HAL_TIMEOUT) ? BSP_ETIMEOUT : BSP_EBUS;
 }
 
-static int32_t lsm6dso_bus_read(void *handle, uint8_t reg,
-                              uint8_t *data, uint16_t len)
+static int32_t imu_bus_read(void *handle, uint8_t reg,
+                            uint8_t *data, uint16_t len)
 {
     return i2c_read_regs(*(uint8_t *)handle, reg, data, len);
+}
+
+static int32_t lis2mdl_bus_write(void *handle, uint8_t reg,
+                                 const uint8_t *data, uint16_t len)
+{
+    return imu_bus_write(handle, (uint8_t)(reg | 0x80u), data, len);
+}
+
+static int32_t lis2mdl_bus_read(void *handle, uint8_t reg,
+                                uint8_t *data, uint16_t len)
+{
+    return imu_bus_read(handle, (uint8_t)(reg | 0x80u), data, len);
 }
 
 static int16_t le16(const uint8_t *p)
@@ -94,18 +93,21 @@ static int16_t le16(const uint8_t *p)
     return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-int bsp_imu_init(void)
+int bsp_imu_motion_init(void)
 {
     uint8_t id = 0;
     uint8_t reset = 1;
     uint8_t found = 0;
     uint32_t reset_start;
+    int probe_rc[2];
+    uint8_t probe_id[2];
+    uint32_t probe_error[2];
     int rc;
 
     s_have_accel = 0;
     s_have_mag = 0;
-    s_lsm6dso_ctx.write_reg = lsm6dso_bus_write;
-    s_lsm6dso_ctx.read_reg = lsm6dso_bus_read;
+    s_lsm6dso_ctx.write_reg = imu_bus_write;
+    s_lsm6dso_ctx.read_reg = imu_bus_read;
     s_lsm6dso_ctx.mdelay = HAL_Delay;
     s_lsm6dso_ctx.handle = &s_accel_addr;
 
@@ -113,14 +115,34 @@ int bsp_imu_init(void)
 
     /* LSM6DSO 的 SA0 可能接地也可能接电源，两个地址都试 */
     for (uint8_t addr = LSM6DSO_ADDR_A; addr <= LSM6DSO_ADDR_B; addr++) {
+        uint8_t index = (uint8_t)(addr - LSM6DSO_ADDR_A);
         s_accel_addr = addr;
-        if (lsm6dso_device_id_get(&s_lsm6dso_ctx, &id) == BSP_OK && id == LSM6DSO_ID) {
+        id = 0u;
+        probe_rc[index] = lsm6dso_device_id_get(&s_lsm6dso_ctx, &id);
+        probe_id[index] = id;
+        probe_error[index] = HAL_I2C_GetError(&hi2c1);
+        if (probe_rc[index] == BSP_OK && id == LSM6DSO_ID) {
             found = 1;
             break;
         }
     }
 
     if (!found) {
+        uint32_t now_ms = HAL_GetTick();
+        if (!s_probe_log_seen ||
+            (uint32_t)(now_ms - s_probe_log_ms) >= 5000u) {
+            s_probe_log_seen = 1u;
+            s_probe_log_ms = now_ms;
+            for (uint8_t index = 0u; index < 2u; index++) {
+                printf("IMU probe addr=0x%02X rc=%d id=0x%02X expected=0x%02X HAL=0x%08lX\r\n",
+                    (unsigned int)(LSM6DSO_ADDR_A + index), probe_rc[index],
+                    (unsigned int)probe_id[index], (unsigned int)LSM6DSO_ID,
+                    (unsigned long)probe_error[index]);
+            }
+            printf("IMU bus PA15/SCL=%u PB7/SDA=%u\r\n",
+                (unsigned int)HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_15),
+                (unsigned int)HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_7));
+        }
         return BSP_ENODEV;
     }
 
@@ -166,15 +188,17 @@ int bsp_imu_init(void)
     }
     s_have_accel = 1;
 
-    /* 磁力计是可选件：不在也不影响六轴 */
-    if (i2c_read_regs(LIS2MDL_ADDR, LIS2MDL_WHO_AM_I, &id, 1u) == BSP_OK && id == LIS2MDL_ID) {
-        if (i2c_write_reg(LIS2MDL_ADDR, LIS2MDL_CFG_C, LIS2MDL_CFG_C_VAL) == BSP_OK &&
-            i2c_write_reg(LIS2MDL_ADDR, LIS2MDL_CFG_A, LIS2MDL_CFG_A_VAL) == BSP_OK) {
-            s_have_mag = 1;
-        }
-    }
-
     return BSP_OK;
+}
+
+int bsp_imu_init(void)
+{
+    int rc = bsp_imu_motion_init();
+
+    if (rc == BSP_OK) {
+        (void)bsp_imu_mag_init();
+    }
+    return rc;
 }
 
 int bsp_imu_data_ready(void)
@@ -270,7 +294,7 @@ int bsp_imu_read_gyro(float xyz[3])
 
 int bsp_imu_read_mag(float xyz[3])
 {
-    uint8_t buf[6];
+    int16_t raw[3];
     int rc;
 
     if (!s_have_mag) {
@@ -280,15 +304,315 @@ int bsp_imu_read_mag(float xyz[3])
         return BSP_EINVAL;
     }
 
-    rc = i2c_read_regs(LIS2MDL_ADDR, LIS2MDL_OUTX_L, buf, 6u);
+    rc = lis2mdl_magnetic_raw_get(&s_lis2mdl_ctx, raw);
     if (rc != BSP_OK) {
         return rc;
     }
 
-    for (int i = 0; i < 3; i++) {
-        xyz[i] = (float)le16(&buf[i * 2]) * MAG_UT_PER_LSB;
+    for (uint8_t axis = 0; axis < 3u; axis++) {
+        xyz[axis] = lis2mdl_from_lsb_to_mgauss(raw[axis]) * 0.1f;
     }
     return BSP_OK;
+}
+
+int bsp_imu_mag_init(void)
+{
+    uint8_t id = 0;
+    int rc;
+
+    s_have_mag = 0;
+    s_lis2mdl_ctx.write_reg = lis2mdl_bus_write;
+    s_lis2mdl_ctx.read_reg = lis2mdl_bus_read;
+    s_lis2mdl_ctx.mdelay = HAL_Delay;
+    s_lis2mdl_ctx.handle = &s_mag_addr;
+
+    HAL_Delay(20u);
+    rc = lis2mdl_device_id_get(&s_lis2mdl_ctx, &id);
+    if (rc != BSP_OK) {
+        return rc;
+    }
+    if (id != LIS2MDL_ID) {
+        return BSP_ENODEV;
+    }
+
+    rc = lis2mdl_sw_reset(&s_lis2mdl_ctx);
+    if (rc != BSP_OK) {
+        return (rc == BSP_EINVAL) ? BSP_ETIMEOUT : rc;
+    }
+    rc = lis2mdl_block_data_update_set(&s_lis2mdl_ctx, PROPERTY_ENABLE);
+    if (rc == BSP_OK) {
+        rc = lis2mdl_data_format_set(&s_lis2mdl_ctx, LIS2MDL_LSB_AT_LOW_ADD);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_power_mode_set(&s_lis2mdl_ctx, LIS2MDL_HIGH_RESOLUTION);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_data_rate_set(&s_lis2mdl_ctx, LIS2MDL_ODR_100Hz);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_set_rst_mode_set(&s_lis2mdl_ctx, LIS2MDL_SENS_OFF_CANC_EVERY_ODR);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_offset_temp_comp_set(&s_lis2mdl_ctx, PROPERTY_ENABLE);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_operating_mode_set(&s_lis2mdl_ctx, LIS2MDL_CONTINUOUS_MODE);
+    }
+    if (rc != BSP_OK) {
+        return rc;
+    }
+
+    s_have_mag = 1;
+    return BSP_OK;
+}
+
+int bsp_imu_mag_set_offset_cancellation(uint8_t enabled)
+{
+    uint8_t cfg[3];
+    int rc;
+
+    if (enabled > 1u) {
+        return BSP_EINVAL;
+    }
+    if (!s_have_mag) {
+        return BSP_ENODEV;
+    }
+    rc = lis2mdl_self_test_set(&s_lis2mdl_ctx, PROPERTY_DISABLE);
+    if (rc == BSP_OK) {
+        rc = lis2mdl_operating_mode_set(&s_lis2mdl_ctx, LIS2MDL_POWER_DOWN);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_set_rst_mode_set(&s_lis2mdl_ctx,
+                                     enabled ? LIS2MDL_SENS_OFF_CANC_EVERY_ODR
+                                             : LIS2MDL_SET_SENS_ODR_DIV_63);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_operating_mode_set(&s_lis2mdl_ctx, LIS2MDL_CONTINUOUS_MODE);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_read_reg(&s_lis2mdl_ctx, LIS2MDL_CFG_REG_A, cfg, 3u);
+    }
+    if (rc == BSP_OK && ((cfg[0] & 0x03u) != 0u ||
+                        (cfg[1] & 0x06u) != (enabled ? 0x02u : 0x00u) ||
+                        (cfg[2] & 0x02u) != 0u)) {
+        rc = BSP_EBUS;
+    }
+    if (rc != BSP_OK) {
+        s_have_mag = 0;
+    }
+    return rc;
+}
+
+int bsp_imu_mag_data_ready(void)
+{
+    uint8_t ready = 0;
+    int rc;
+
+    if (!s_have_mag) {
+        return BSP_ENODEV;
+    }
+    rc = lis2mdl_mag_data_ready_get(&s_lis2mdl_ctx, &ready);
+    if (rc != BSP_OK) {
+        return rc;
+    }
+    return (ready != 0u) ? BSP_OK : BSP_EBUSY;
+}
+
+int bsp_imu_read_magnetic(bsp_imu_magnetic_t *out)
+{
+    bsp_imu_magnetic_t sample;
+    int rc;
+
+    if (out == NULL) {
+        return BSP_EINVAL;
+    }
+    rc = bsp_imu_mag_data_ready();
+    if (rc != BSP_OK) {
+        return rc;
+    }
+    rc = lis2mdl_magnetic_raw_get(&s_lis2mdl_ctx, sample.raw);
+    if (rc != BSP_OK) {
+        return rc;
+    }
+    for (uint8_t axis = 0; axis < 3u; axis++) {
+        sample.mag_ut[axis] = lis2mdl_from_lsb_to_mgauss(sample.raw[axis]) * 0.1f;
+    }
+    sample.timestamp_ms = bsp_port_millis();
+    *out = sample;
+    return BSP_OK;
+}
+
+int bsp_imu_mag_diagnostics(bsp_imu_mag_diagnostics_t *out)
+{
+    bsp_imu_mag_diagnostics_t diagnostic;
+    uint8_t raw_bytes[6];
+    int rc;
+
+    if (out == NULL) {
+        return BSP_EINVAL;
+    }
+    if (s_lis2mdl_ctx.handle == NULL) {
+        return BSP_ENODEV;
+    }
+    rc = lis2mdl_device_id_get(&s_lis2mdl_ctx, &diagnostic.who_am_i);
+    if (rc == BSP_OK) {
+        rc = lis2mdl_read_reg(&s_lis2mdl_ctx, LIS2MDL_CFG_REG_A, diagnostic.cfg, 3u);
+    }
+    for (uint8_t index = 0; index < 3u && rc == BSP_OK; index++) {
+        rc = i2c_read_regs(s_mag_addr, (uint8_t)(LIS2MDL_CFG_REG_A + index),
+                           &diagnostic.cfg_single[index], 1u);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_mag_user_offset_get(&s_lis2mdl_ctx, diagnostic.offset);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_read_reg(&s_lis2mdl_ctx, LIS2MDL_STATUS_REG, &diagnostic.status, 1u);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_magnetic_raw_get(&s_lis2mdl_ctx, diagnostic.raw_burst);
+    }
+    for (uint8_t index = 0; index < 6u && rc == BSP_OK; index++) {
+        rc = i2c_read_regs(s_mag_addr, (uint8_t)(LIS2MDL_OUTX_L_REG + index),
+                           &raw_bytes[index], 1u);
+    }
+    if (rc != BSP_OK) {
+        return rc;
+    }
+    for (uint8_t axis = 0; axis < 3u; axis++) {
+        diagnostic.raw_single[axis] = le16(&raw_bytes[axis * 2u]);
+    }
+    *out = diagnostic;
+    return BSP_OK;
+}
+
+static int mag_self_test_sample(int16_t raw[3], uint32_t started_ms)
+{
+    uint8_t ready;
+    int rc;
+
+    for (;;) {
+        if ((uint32_t)(bsp_port_millis() - started_ms) >= MAG_SELF_TEST_TIMEOUT_MS) {
+            return BSP_ETIMEOUT;
+        }
+        rc = lis2mdl_mag_data_ready_get(&s_lis2mdl_ctx, &ready);
+        if (rc != BSP_OK) {
+            return rc;
+        }
+        if (ready != 0u) {
+            return lis2mdl_magnetic_raw_get(&s_lis2mdl_ctx, raw);
+        }
+        bsp_port_delay_ms(1u);
+    }
+}
+
+static int mag_self_test_average(float mean_ut[3], uint32_t started_ms)
+{
+    int16_t raw[3];
+    int rc = mag_self_test_sample(raw, started_ms);
+
+    if (rc != BSP_OK) {
+        return rc;
+    }
+    for (uint8_t sample_index = 0; sample_index < MAG_SELF_TEST_SAMPLES; sample_index++) {
+        rc = mag_self_test_sample(raw, started_ms);
+        if (rc != BSP_OK) {
+            return rc;
+        }
+        for (uint8_t axis = 0; axis < 3u; axis++) {
+            mean_ut[axis] += lis2mdl_from_lsb_to_mgauss(raw[axis]) * 0.1f;
+        }
+    }
+    for (uint8_t axis = 0; axis < 3u; axis++) {
+        mean_ut[axis] /= (float)MAG_SELF_TEST_SAMPLES;
+    }
+    return BSP_OK;
+}
+
+int bsp_imu_mag_self_test(bsp_imu_mag_self_test_t *out)
+{
+    bsp_imu_mag_self_test_t result = {0};
+    uint8_t saved_cfg[3];
+    uint8_t test_cfg[3] = {0x8Cu, 0x00u, 0x10u};
+    uint8_t restore_cfg_c;
+    uint8_t readback;
+    int16_t discarded[3];
+    uint32_t started_ms;
+    int rc;
+    int restore_rc;
+
+    if (out == NULL) {
+        return BSP_EINVAL;
+    }
+    *out = result;
+    if (!s_have_mag) {
+        return BSP_ENODEV;
+    }
+    for (uint8_t index = 0; index < 3u; index++) {
+        rc = i2c_read_regs(s_mag_addr, (uint8_t)(LIS2MDL_CFG_REG_A + index),
+                           &saved_cfg[index], 1u);
+        if (rc != BSP_OK) {
+            return rc;
+        }
+    }
+    started_ms = bsp_port_millis();
+    rc = lis2mdl_write_reg(&s_lis2mdl_ctx, LIS2MDL_CFG_REG_A, test_cfg, 3u);
+    for (uint8_t index = 0; index < 3u && rc == BSP_OK; index++) {
+        rc = i2c_read_regs(s_mag_addr, (uint8_t)(LIS2MDL_CFG_REG_A + index), &readback, 1u);
+        if (rc == BSP_OK && readback != test_cfg[index]) {
+            rc = BSP_EBUS;
+        }
+    }
+    if (rc == BSP_OK) {
+        bsp_port_delay_ms(20u);
+        rc = mag_self_test_average(result.baseline_ut, started_ms);
+    }
+    if (rc == BSP_OK) {
+        rc = lis2mdl_self_test_set(&s_lis2mdl_ctx, PROPERTY_ENABLE);
+    }
+    if (rc == BSP_OK) {
+        bsp_port_delay_ms(60u);
+        rc = mag_self_test_average(result.stimulated_ut, started_ms);
+    }
+    if (rc == BSP_OK) {
+        result.passed = 1;
+        for (uint8_t axis = 0; axis < 3u; axis++) {
+            float delta = result.stimulated_ut[axis] - result.baseline_ut[axis];
+            result.delta_ut[axis] = (delta < 0.0f) ? -delta : delta;
+            if (result.delta_ut[axis] < MAG_SELF_TEST_MIN_UT ||
+                result.delta_ut[axis] > MAG_SELF_TEST_MAX_UT) {
+                result.passed = 0;
+            }
+        }
+    }
+
+    restore_cfg_c = (uint8_t)(saved_cfg[2] & ~0x02u);
+    result.restore_rc = lis2mdl_write_reg(&s_lis2mdl_ctx, LIS2MDL_CFG_REG_C, &restore_cfg_c, 1u);
+    restore_rc = lis2mdl_write_reg(&s_lis2mdl_ctx, LIS2MDL_CFG_REG_B, &saved_cfg[1], 1u);
+    if (result.restore_rc == BSP_OK) {
+        result.restore_rc = restore_rc;
+    }
+    restore_rc = lis2mdl_write_reg(&s_lis2mdl_ctx, LIS2MDL_CFG_REG_A, &saved_cfg[0], 1u);
+    if (result.restore_rc == BSP_OK) {
+        result.restore_rc = restore_rc;
+    }
+    for (uint8_t index = 0; index < 3u && result.restore_rc == BSP_OK; index++) {
+        uint8_t expected = (index == 2u) ? restore_cfg_c : saved_cfg[index];
+        result.restore_rc = i2c_read_regs(s_mag_addr,
+                                         (uint8_t)(LIS2MDL_CFG_REG_A + index), &readback, 1u);
+        if (result.restore_rc == BSP_OK && readback != expected) {
+            result.restore_rc = BSP_EBUS;
+        }
+    }
+    if (result.restore_rc == BSP_OK) {
+        bsp_port_delay_ms(20u);
+        result.restore_rc = lis2mdl_magnetic_raw_get(&s_lis2mdl_ctx, discarded);
+    }
+    if (result.restore_rc != BSP_OK) {
+        s_have_mag = 0;
+        result.passed = 0;
+    }
+    *out = result;
+    return (result.restore_rc != BSP_OK) ? result.restore_rc : rc;
 }
 
 int bsp_imu_read(bsp_imu_sample_t *out)

@@ -6,8 +6,7 @@
  * `servo_cylinder.c`：帧解析、校验、命令封装都在这里完成，上层只调
  * `bsp_servo_extend()` / `bsp_servo_read_status()`。
  *
- * 与旧固件的一处差异：旧解析器只认 SOF = AA 55，而旧固件自己发的是 55 AA，
- * 这里两种顺序都接受（仍要求两字节不同），避免同一台电缸在不同固件版本上不合。
+ * 按设备协议区分方向：请求帧头为 55 AA，应答帧头为 AA 55。
  */
 #include <string.h>
 
@@ -68,6 +67,7 @@ static struct {
     uint32_t           timeout_ms;
     uint32_t           tx_started_ms;
     int                result;
+    bsp_servo_diagnostics_t diagnostic;
 } s;
 
 static void parser_reset(void)
@@ -97,33 +97,37 @@ static void servo_feed_byte(uint8_t c)
 {
     uint32_t now_ms = bsp_port_millis();
 
+    if (s.waiting) {
+        s.diagnostic.rx_bytes++;
+        if (s.diagnostic.rx_len < BSP_SERVO_DIAG_RX_MAX) {
+            s.diagnostic.rx[s.diagnostic.rx_len++] = c;
+        }
+    }
     if ((s.first_sof != 0u || s.st != PS_SOF) &&
         (uint32_t)(now_ms - s.last_byte_ms) > PARSER_TIMEOUT_MS) {
+        if (s.waiting) {
+            s.diagnostic.parser_timeouts++;
+        }
         parser_reset();
     }
     s.last_byte_ms = now_ms;
 
     switch (s.st) {
     case PS_SOF:
-        if (c == 0x55u || c == 0xAAu) {
-            if (s.first_sof == 0u) {
-                s.first_sof = c;
-            } else if (s.first_sof != c) {
-                s.st = PS_LEN;
-                s.sum = 0;
-            } else {
-                s.first_sof = c;
-            }
+        if (s.first_sof == 0xAAu && c == 0x55u) {
+            s.st = PS_LEN;
+            s.sum = 0;
         } else {
-            s.first_sof = 0;
+            s.first_sof = (c == 0xAAu) ? c : 0u;
         }
         break;
 
     case PS_LEN:
         s.len = c;
         s.sum = c;
-        if (s.len < 3u) {
+        if (s.len < 3u || s.len > STATUS_PAYLOAD + 3u) {
             parser_reset();
+            s.first_sof = (c == 0xAAu) ? c : 0u;
         } else {
             s.remain = (uint8_t)(s.len - 3u);
             s.st = PS_ID;
@@ -172,10 +176,19 @@ static void servo_feed_byte(uint8_t c)
         break;
 
     case PS_CKSUM:
+        if (s.waiting) {
+            if ((uint8_t)s.sum == c) {
+                s.diagnostic.valid_frames++;
+            } else {
+                s.diagnostic.checksum_errors++;
+            }
+        }
         if (s.waiting && !s.done && s.id == SERVO_ID && s.cmd == s.expect_cmd &&
             s.reg == s.expect_reg &&
             (uint8_t)s.sum == c && s.plen == STATUS_PAYLOAD) {
             status_from_payload(&s.status);
+            s.status.timestamp_ms = now_ms;
+            s.diagnostic.matched_frames++;
             __DMB();
             s.done = 1;
         }
@@ -192,12 +205,13 @@ static uint8_t build_frame(uint8_t *buf, uint8_t cmd, uint16_t reg,
                            const uint8_t *pl, uint8_t n)
 {
     uint16_t sum;
-    uint8_t  i;
+    uint8_t  index;
+    uint8_t  offset = 5u;
 
     buf[0] = 0x55u;
     buf[1] = 0xAAu;
 
-    buf[2] = (uint8_t)(n + 3u);
+    buf[2] = (uint8_t)(n + (cmd == CMD_RD_STATUS ? 1u : 3u));
     sum = buf[2];
 
     buf[3] = (uint8_t)SERVO_ID;
@@ -206,20 +220,21 @@ static uint8_t build_frame(uint8_t *buf, uint8_t cmd, uint16_t reg,
     buf[4] = cmd;
     sum += cmd;
 
-    buf[5] = (uint8_t)(reg & 0xFFu);
-    sum += buf[5];
-
-    buf[6] = (uint8_t)(reg >> 8);
-    sum += buf[6];
-
-    for (i = 0; i < n; i++) {
-        buf[7u + i] = pl[i];
-        sum += pl[i];
+    if (cmd != CMD_RD_STATUS) {
+        buf[offset] = (uint8_t)(reg & 0xFFu);
+        sum += buf[offset++];
+        buf[offset] = (uint8_t)(reg >> 8);
+        sum += buf[offset++];
     }
 
-    buf[7u + n] = (uint8_t)sum;
+    for (index = 0u; index < n; index++) {
+        buf[offset] = pl[index];
+        sum += buf[offset++];
+    }
 
-    return (uint8_t)(n + 8u);
+    buf[offset++] = (uint8_t)sum;
+
+    return offset;
 }
 
 static int transmit_frame(uint8_t cmd, uint16_t reg, const uint8_t *pl, uint8_t n)
@@ -229,11 +244,18 @@ static int transmit_frame(uint8_t cmd, uint16_t reg, const uint8_t *pl, uint8_t 
 
     s.tx_started_ms = bsp_port_millis();
     s.tx_is_stop = (cmd == CMD_WR_REGISTER && reg == REG_STOP) ? 1u : 0u;
+    if (!s.tx_is_stop) {
+        memcpy(s.diagnostic.tx, s.tx_buf, len);
+        s.diagnostic.tx_len = len;
+    }
     s.tx_busy = 1u;
     rc = HAL_UART_Transmit_IT(&huart3, s.tx_buf, len);
     if (rc != HAL_OK) {
         s.tx_busy = 0u;
         return (rc == HAL_BUSY) ? BSP_EBUSY : BSP_EBUS;
+    }
+    if (!s.tx_is_stop) {
+        s.diagnostic.tx_started++;
     }
     return BSP_OK;
 }
@@ -250,6 +272,7 @@ static int start_request(uint8_t cmd, uint16_t reg, const uint8_t *pl, uint8_t n
 
     primask = __get_PRIMASK();
     __disable_irq();
+    memset(&s.diagnostic, 0, sizeof(s.diagnostic));
     parser_reset();
     s.expect_cmd = cmd;
     s.expect_reg = reg;
@@ -271,6 +294,9 @@ static int start_request(uint8_t cmd, uint16_t reg, const uint8_t *pl, uint8_t n
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == USART3) {
+        if (!s.tx_is_stop) {
+            s.diagnostic.tx_completed++;
+        }
         s.tx_busy = 0u;
     }
 }
@@ -333,6 +359,7 @@ int bsp_servo_result(bsp_servo_status_t *st)
 
 int bsp_servo_init(void)
 {
+    memset(&s.diagnostic, 0, sizeof(s.diagnostic));
     parser_reset();
     s.done = 0u;
     s.waiting = 0u;
@@ -341,6 +368,22 @@ int bsp_servo_init(void)
     s.stop_pending = 0u;
     s.expect_cmd = 0u;
     return bsp_port_uart3_rx_start(servo_feed_byte);
+}
+
+int bsp_servo_get_diagnostics(bsp_servo_diagnostics_t *diagnostic)
+{
+    uint32_t primask;
+
+    if (diagnostic == NULL) {
+        return BSP_EINVAL;
+    }
+    primask = __get_PRIMASK();
+    __disable_irq();
+    *diagnostic = s.diagnostic;
+    diagnostic->uart_error_flags = bsp_port_uart3_error_flags();
+    diagnostic->uart_rx_active = huart3.RxState == HAL_UART_STATE_BUSY_RX ? 1u : 0u;
+    __set_PRIMASK(primask);
+    return BSP_OK;
 }
 
 int bsp_servo_extend(uint16_t speed, uint16_t pos,

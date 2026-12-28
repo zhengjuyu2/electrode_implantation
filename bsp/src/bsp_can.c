@@ -168,6 +168,10 @@ int bsp_can_send(const bsp_can_frame_t *f, uint32_t timeout_ms)
         return BSP_EBUS;    /* 发送 FIFO 满 */
     }
 
+    if (timeout_ms == 0u) {
+        return BSP_OK;
+    }
+
     /* AutoRetransmission = DISABLE，所以只能等这一帧真发出去或超时 */
     deadline = bsp_port_millis() + timeout_ms;
     while (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1) < free_before) {

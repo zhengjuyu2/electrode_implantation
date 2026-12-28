@@ -25,6 +25,7 @@ typedef void (*bsp_port_rx_byte_fn)(uint8_t byte);
 
 /** 启动 USART3 的逐字节接收中断，并把收到的字节转给 fn。 */
 int bsp_port_uart3_rx_start(bsp_port_rx_byte_fn fn);
+uint32_t bsp_port_uart3_error_flags(void);
 
 /** ADS1220 的 DRDY：返回 1 表示已有新数据（PC13 为低）。 */
 int bsp_port_ads_drdy_level(void);

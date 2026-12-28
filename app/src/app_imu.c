@@ -1,58 +1,83 @@
-/**
- * @file    app_imu.c
- * @brief   IMU 阶段 —— 当前为**空实现**（`APP_IMU_ENABLE == 0`）。
- *
- * 为什么先空着：IMU 的唯一用途是给力判据做重力补偿（见 `知识库/力传重力补偿.md`），
- * 而补偿系数要靠多姿态标定才能确定，硬件还没焊。先把接口占住、把调用点接好，
- * 等框架搭完再启用，避免现在就把 `app_force` 改成"依赖 IMU"。
- *
- * 启用步骤（届时按顺序做）：
- *   1. `app_config.h` 里 `APP_IMU_ENABLE` 改 1；
- *   2. 实现 `app_imu_step()`：`bsp_imu_read()` → 加速度低通 + 陀螺互补滤波 → 存单位矢量；
- *   3. `app_main_init()` 里 `#if APP_IMU_ENABLE` 段会调用 `app_imu_init()`；
- *   4. `app_force.c` 的零点改为 `b + kx·gx + ky·gy + kz·gz`，并在 `g` 不可用时上报
- *      `APP_FAULT_SELFTEST`（已定：拒绝使能，不降级）。
- */
 #include "app_imu.h"
+
+#include <stddef.h>
 
 #include "app_config.h"
 #include "bsp_err.h"
+#include "bsp_imu.h"
 
-#if APP_IMU_ENABLE
-
-/* 预留：启用时在这里实现互补滤波与快照（约 50 行）。
-   状态量：float s_g[3]; uint32_t s_g_ms; bool s_ready;
-   滤波：alpha ≈ 0.98 @100 Hz（时间常数约 0.5 s），用 bsp_imu_read_gyro() 积分、
-   bsp_imu_read_accel() 归一化后校正，最后输出机体系重力单位矢量。 */
-
-#else /* !APP_IMU_ENABLE —— 空实现 */
+static bool s_driver_ready;
+static int s_last_error;
+static uint32_t s_next_retry_ms;
+static bool s_motion_valid;
+static bsp_imu_motion_t s_motion;
 
 int app_imu_init(uint32_t now_ms)
 {
-    (void)now_ms;
-    return BSP_ENOTSUP;   /* 未启用：调用方据此知道拿不到重力方向 */
+    s_motion_valid = false;
+    s_next_retry_ms = now_ms + APP_SENSOR_INIT_RETRY_MS;
+#if APP_IMU_ENABLE
+    s_last_error = bsp_imu_motion_init();
+    s_driver_ready = s_last_error == BSP_OK;
+#else
+    s_driver_ready = false;
+    s_last_error = BSP_ENOTSUP;
+#endif
+    return s_last_error;
 }
 
 void app_imu_step(uint32_t now_ms)
 {
+    bsp_imu_motion_t sample;
+    int result;
+
     (void)now_ms;
+    if (!s_driver_ready) {
+#if APP_IMU_ENABLE
+        if ((int32_t)(now_ms - s_next_retry_ms) >= 0) {
+            (void)app_imu_init(now_ms);
+        }
+#endif
+        return;
+    }
+    result = bsp_imu_read_motion(&sample);
+    if (result != BSP_EBUSY) {
+        s_last_error = result;
+    }
+    if (result == BSP_OK) {
+        s_motion = sample;
+        s_motion_valid = true;
+    } else if (result != BSP_EBUSY) {
+        s_motion_valid = false;
+    }
 }
 
-bool app_imu_gravity(float g_out[3])
+uint32_t app_imu_motion_age_ms(uint32_t now_ms)
 {
-    (void)g_out;
-    return false;
-}
-
-uint32_t app_imu_gravity_age_ms(uint32_t now_ms)
-{
-    (void)now_ms;
-    return UINT32_MAX;     /* 从未有过有效样本 */
+    return s_motion_valid ? (uint32_t)(now_ms - s_motion.timestamp_ms) : UINT32_MAX;
 }
 
 bool app_imu_ready(void)
 {
-    return false;
+    return s_driver_ready;
 }
 
-#endif /* APP_IMU_ENABLE */
+int app_imu_last_error(void)
+{
+    return s_last_error;
+}
+
+bool app_imu_motion(float accel_mps2[3], float gyro_dps[3],
+                    uint32_t *timestamp_ms)
+{
+    if (!s_motion_valid || accel_mps2 == NULL || gyro_dps == NULL ||
+        timestamp_ms == NULL) {
+        return false;
+    }
+    for (uint8_t axis = 0u; axis < 3u; axis++) {
+        accel_mps2[axis] = s_motion.accel_mps2[axis];
+        gyro_dps[axis] = s_motion.gyro_dps[axis];
+    }
+    *timestamp_ms = s_motion.timestamp_ms;
+    return true;
+}
