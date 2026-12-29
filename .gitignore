@@ -1,11 +1,16 @@
-# ---- Keil MDK 构建产物 ----
-MDK-ARM/electrode_implantation_device_g431/
-MDK-ARM/*.uvguix.*
-MDK-ARM/*.lst
-MDK-ARM/*.bak-*
-MDK-ARM/DebugConfig/
-MDK-ARM/RTE/
-MDK-ARM/.vscode/
+.git/
+.vs/
+.vscode/
+.idea/
+**/MDK-ARM/Objects/
+**/MDK-ARM/Listings/
+**/MDK-ARM/DebugConfig/
+**/MDK-ARM/RTE/
+**/MDK-ARM/electrode_implantation_device_g431/
+**/MDK-ARM/electrode_implantation_device_main_control_g431/
+*.uvoptx
+*.uvguix.*
+*.bak-*
 *.o
 *.d
 *.crf
@@ -15,15 +20,13 @@ MDK-ARM/.vscode/
 *.map
 *.dep
 *.lnp
-*.sct
 *.iex
-*.htm
+*.lst
 *.build_log.htm
-
-# ---- 编辑器 / 系统 ----
-.vscode/
-.vs/
-.idea/
+*.log
+*.tmp
+*.zip
+*.7z
+*.rar
 Thumbs.db
 desktop.ini
-*.log

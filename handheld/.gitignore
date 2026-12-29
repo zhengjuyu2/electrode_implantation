@@ -1,0 +1,29 @@
+# ---- Keil MDK 构建产物 ----
+MDK-ARM/electrode_implantation_device_g431/
+MDK-ARM/*.uvguix.*
+MDK-ARM/*.lst
+MDK-ARM/*.bak-*
+MDK-ARM/DebugConfig/
+MDK-ARM/RTE/
+MDK-ARM/.vscode/
+*.o
+*.d
+*.crf
+*.axf
+*.hex
+*.bin
+*.map
+*.dep
+*.lnp
+*.sct
+*.iex
+*.htm
+*.build_log.htm
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.vs/
+.idea/
+Thumbs.db
+desktop.ini
+*.log
